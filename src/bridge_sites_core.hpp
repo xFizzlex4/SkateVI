@@ -170,6 +170,15 @@ inline File shape_check(const Box& copy, const Box& file, float* gap = nullptr) 
     return off <= kShapeBoxTolM ? File::kTrue : File::kRefused;
 }
 
+// The shape_check result a bind keeps. The runtime poses its copy at the latest send its worker processed, which can
+// be older than the send it is boxed against: while the leaf moves nothing is kept, and a refusal is kept only once
+// the leaf stood still for `idle_ms` (every recent send at the same pose), else it is measured again. A match is kept
+// at once: a lagging copy only adds to the gap.
+inline File kept_shape(File measured, bool moving, uint64_t still_ms, uint64_t idle_ms) {
+    if (moving) return File::kPending;
+    return measured == File::kRefused && still_ms < idle_ms ? File::kPending : measured;
+}
+
 // The bound entity was promoted (still dyn_mover_static_ms) at `p`: the site's static pose from now on (and cached).
 inline void settle(Site& s, const mover::Pose& p) {
     s.pose = p;

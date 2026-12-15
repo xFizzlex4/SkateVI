@@ -198,6 +198,7 @@ struct Track {
     bool have_body = false;
     bool present = false;         // in the last send
     ULONGLONG sent_tick = 0;      // `now` of the last send it was in
+    mover::Pose sent_pose;        // its body's pose in that send (position with the lookahead, axes as sent)
     ULONGLONG posed_tick = 0;     // `now` of the last pose read (sent or not: lips and still-since use it)
     // interaction reach: approach speed toward the skater from the distance change between frames (velocity
     // is only read for bodies), and whether it was in reach last send (hysteresis)
@@ -2289,23 +2290,26 @@ std::vector<SvHostTri> fetch_static_copy(void* rt, const Track& t) {
     return out;
 }
 
-// A bound site entity's shape, decided once per bind (bsite::shape_check): the runtime's static copy of its body and
-// the site's file template, both boxed in the body's frame at its last sent pose `at`. While the body moves the copy
-// is posed at an older pose than `at`: wait. Null: the file template is the shape the runtime uses.
-const char* site_shape_refusal(void* rt, const Track& t, bsite::Site& site, const mover::Pose& at) {
+// A bound site entity's shape, decided once per bind (bsite::shape_check, bsite::kept_shape): the runtime's static
+// copy of its body and the site's file template, both boxed in the body's frame at its last sent pose (the runtime
+// poses the copy at a sent body's position and axes: HostBody::point). Null: the file template is the shape the
+// runtime uses.
+const char* site_shape_refusal(void* rt, const Track& t, bsite::Site& site, ULONGLONG now) {
     if (site.shape == bsite::File::kPending && !t.moving) {
         bsite::Box copy, file;
         for (const SvHostTri& tri : fetch_static_copy(rt, t))
             for (const SvVec3& w : {tri.a, tri.b, tri.c}) {
                 const float wp[3] = {w.x, w.y, w.z};
                 float l[3];
-                bsite::to_frame(at, wp, l);
+                bsite::to_frame(t.sent_pose, wp, l);
                 bsite::grow(copy, l);
             }
         const ebounds::Model& m = *ebounds::model(t.model);  // static_refusal: the site's template is loaded
         for (size_t i = 0; i + 3 <= m.tris.size(); i += 3) bsite::grow(file, &m.tris[i]);
         float gap = 0;
-        site.shape = bsite::shape_check(copy, file, &gap);
+        const ULONGLONG still_ms = now - std::max(t.moved_at, t.first_listed);
+        site.shape = bsite::kept_shape(bsite::shape_check(copy, file, &gap), t.moving, still_ms,
+                                       static_cast<uint64_t>(S().cfg.mover_idle_ms));
         if (site.shape != bsite::File::kPending)
             DLOGI("bridge site %d %s: entity #%u %s (%016llX) runtime shape %s its file template, largest box face gap "
                   "%.2f m (tolerance %.2f m)%s", t.site, site.name.c_str(), t.id, ebounds::name_of(t.model),
@@ -2331,7 +2335,7 @@ void promote_check(void* rt, Track& t, ULONGLONG now) {
     const mover::Delta d = mover::delta(st, cur, 0);
     bsite::Site* site = t.site >= 0 ? &s.sites[static_cast<size_t>(t.site)] : nullptr;
     const char* no = static_refusal(t);
-    if (site && !no) no = site_shape_refusal(rt, t, *site, cur);
+    if (site && !no) no = site_shape_refusal(rt, t, *site, now);
     const ULONGLONG since = std::max(t.moved_at, t.first_listed);
     if (site) {  // 2026-12-14 (owner) bridge sites: start static at the site's pose, or take its copy out of the world
         const mover::Delta sd = mover::delta(site->pose, cur, 0);
@@ -3141,6 +3145,10 @@ bool tick(const vise::NativeHandle& player, bool skating, HMODULE rt_mod, void* 
         ++t->sent;
         t->last_sent = now;
         t->sent_tick = now;  // 2026-12-09 dynobj
+        const SvVec3 sent[4] = {b.right, b.forward, b.up, b.position};
+        for (int i = 0; i < 3; ++i)
+            t->sent_pose.ax[i][0] = sent[i].x, t->sent_pose.ax[i][1] = sent[i].y, t->sent_pose.ax[i][2] = sent[i].z;
+        t->sent_pose.o[0] = sent[3].x, t->sent_pose.o[1] = sent[3].y, t->sent_pose.o[2] = sent[3].z;
         if (t->kind != kKindObject) (t->kind == kKindVehicle ? veh : peds) += 1;  // 2026-12-09 dynobj: props were counted as peds
     }
     obj_presence(now);  // 2026-12-09 dynobj: present / absent transitions per prop (the flicker proof)
