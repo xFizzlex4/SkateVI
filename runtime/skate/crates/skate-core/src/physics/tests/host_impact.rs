@@ -1,4 +1,4 @@
-// Modified by xdyujx for GTA VI (vise-skate), 2026-12-14: exchange_bound and begins_placed checks; approach at the contact point, overlap deeper than its closing, the body's own weight, ContactEpisodes; the two-body bound, the body's ground, host-driven impacts as hits, one collision across a contact's solves, a pushed body's echo. Apache-2.0, see runtime/NOTICE.
+// Modified by xdyujx for GTA VI (vise-skate), 2026-12-14: exchange_bound and begins_placed checks; approach at the contact point, overlap deeper than its closing, the body's own weight, ContactEpisodes; the two-body bound, the body's ground, host-driven impacts as hits, one collision across a contact's solves, a pushed body's echo, a second hit after parting. Apache-2.0, see runtime/NOTICE.
 use super::*;
 use crate::physics::{
     contact::RetailContactInput,
@@ -429,6 +429,31 @@ fn a_contact_gives_a_body_no_more_over_its_solves_than_the_riders_closing_explai
     let total: f32 = delivered.iter().sum();
     assert!((total - explained).abs() < 1e-2, "{delivered:?}: {total} N s against {explained}");
     assert_eq!(delivered[0], 400.0, "the first solve is within it");
+}
+
+#[test]
+fn a_second_hit_after_he_bounced_back_gets_its_own_collision() {
+    // Arrange: he hits the 179 kg prop at 2.9 m/s and its collision is spent; next solve he moves away from it while a
+    // row still touches it (bounced back), then pumps into it again at 2.9 m/s
+    let (body_kg, push) = (179.0, Vector3::new(400.0, 0.0, 0.0));
+    let rider = exchange(10.0, body_kg);
+    let explained = closing_explains(RIDER_KG, body_kg, 2.9);
+    let mut episodes = ContactEpisodes::default();
+    for solve in 1..=2 {
+        episodes.begin_solve(solve);
+        episodes.allowed(9, push, Approach::closing(2.9), &rider);
+        episodes.end_solve([9]);
+    }
+
+    // Act
+    episodes.begin_solve(3);
+    episodes.allowed(9, Vector3::new(1.0, 0.0, 0.0), Approach::closing(0.0), &rider);
+    episodes.end_solve([9]);
+    episodes.begin_solve(4);
+    let second_hit = episodes.allowed(9, push, Approach::closing(2.9), &rider);
+
+    // Assert: what the weights alone allow (no ground, a sideways push) is nothing, so all of it is the collision
+    assert!((second_hit - explained).abs() < 1e-2, "{second_hit} N s against {explained}");
 }
 
 #[test]

@@ -1,4 +1,4 @@
-// Modified by xdyujx for GTA VI (vise-skate), 2026-12-09: SK8V overlay patch 0053 (SKATEV_HULK host contacts); 2026-12-13: struck carry-over for every movable host body (props, vehicles), not only characters; 2026-12-13: ground support for props (they rest on the static world in the solve); 2026-12-14: support with the prop's own volumes (task 8), its mesh box in the entity's own frame (HostBody::shape_orientation, support_box; task 8 fix round); 2026-12-14: support only for props the rider reaches this tick or the solve carries (gravity and the floor on every carried tick; held at GTA's height where no static floor is in reach), none for a non-finite pose; 2026-12-14: each proxy's reported impulse bounded by what the rider brought to it (ContactEpisodes: his parts' approach where they touch, a contact begun without closing a placement credited the weights only; the ground resists no more of a push than was reported; pushes bounded to nothing not reported); the two-body bound with the body's ground, a host-driven impact a hit, a proxy reported nothing not struck; the pushes told to the host per body (PushEcho), its motion within them no strike. Apache-2.0, see runtime/NOTICE.
+// Modified by xdyujx for GTA VI (vise-skate), 2026-12-09: SK8V overlay patch 0053 (SKATEV_HULK host contacts); 2026-12-13: struck carry-over for every movable host body (props, vehicles), not only characters; 2026-12-13: ground support for props (they rest on the static world in the solve); 2026-12-14: support with the prop's own volumes (task 8), its mesh box in the entity's own frame (HostBody::shape_orientation, support_box; task 8 fix round); 2026-12-14: support only for props the rider reaches this tick or the solve carries (gravity and the floor on every carried tick; held at GTA's height where no static floor is in reach), none for a non-finite pose; 2026-12-14: each proxy's reported impulse bounded by what the rider brought to it (ContactEpisodes: his parts' approach where they touch, a contact begun without closing a placement credited the weights only; the ground resists no more of a push than was reported; pushes bounded to nothing not reported); the two-body bound with the body's ground, a host-driven impact a hit, a proxy reported nothing not struck; the pushes told to the host per body (PushEcho), its motion within them no strike; a contact ends when no row of his touches. Apache-2.0, see runtime/NOTICE.
 //! SkateV contact exchange with a foreign host's moving entities (GTA
 //! vehicles and props). Shared contacts, separate physics owners: each nearby
 //! host entity joins the board/skater solve as an attached proxy body carrying
@@ -159,9 +159,6 @@ pub(crate) struct Proxies {
     /// (`note_approach`; `impact` marks one a host-driven impact struck): what
     /// `collect` credits him with bringing to it.
     pub approach: Vec<Approach>,
-    /// Per proxy: the rider has a contact with it going into this solve (any
-    /// row, pushing or not, or a host-driven impact): their contact goes on.
-    pub near: Vec<bool>,
     /// The rider's contacts with host bodies across solves (`collect`).
     pub episodes: ContactEpisodes,
     /// Per movable body (tag): the energy the pushes the host was told to apply to it added since it last rested
@@ -377,8 +374,6 @@ impl Proxies {
         }
         self.approach.clear();
         self.approach.resize(self.bodies.len(), Approach::default());
-        self.near.clear();
-        self.near.resize(self.bodies.len(), false);
     }
 
     /// Impacts driven by a host entity's own motion (a car striking the
@@ -416,7 +411,6 @@ impl Proxies {
         );
         for impact in &impacts {
             self.approach[impact.proxy].struck = true;
-            self.near[impact.proxy] = true;
             // The point in the host's frame: GTA applies the push to the body
             // where it reports it, not where this solve carries it.
             let tag = self.inputs[impact.proxy].tag;
@@ -607,16 +601,14 @@ impl Proxies {
         out
     }
 
-    /// Notes, per proxy, whether the rider has any contact with it (`near`)
-    /// and how his contacts that act in this solve (`reaches`) meet it where
-    /// the two touch (`approach`), for `collect`. A spinning board or a
+    /// Notes, per proxy, how the rider's contacts that act in this solve
+    /// (`reaches`) meet it where the two touch (`approach`), for `collect`. A spinning board or a
     /// swinging limb closes on a prop the rider's centre only passes.
     pub fn note_approach(&mut self, contacts: &[BoardCollision], rider: &dyn Fn(CollisionBody, Vector3) -> Option<Vector3>, dt: f32) {
         for (i, b) in self.bodies.iter().enumerate() {
             let body = CollisionBody::Attached(self.base + i);
             for c in contacts {
                 let Some((gap, approach)) = rider_contact(c, body, b, rider) else { continue };
-                self.near[i] = true;
                 if reaches(gap, approach, dt) {
                     self.approach[i].row(gap, approach, dt);
                 }
@@ -858,9 +850,11 @@ impl Proxies {
                 }
             }
         }
-        let near = &self.near;
+        // the two part when no row of his pushed it and no host-driven impact struck it (a predictive row that does not
+        // reach it is no contact)
+        let approach = &self.approach;
         self.episodes.end_solve(
-            (0..self.bodies.len()).filter(|p| touched[*p] || near.get(*p).copied().unwrap_or(false)).map(|p| self.inputs[p].tag),
+            (0..self.bodies.len()).filter(|p| touched[*p] || approach.get(*p).is_some_and(|a| a.struck)).map(|p| self.inputs[p].tag),
         );
         // The ground resists no more of the rows' push than was reported (`ground_after_bound`).
         let reported: Vec<Vector3> = (0..self.bodies.len()).map(|p| pushed(&self.impulses[rows.clone()], p)).collect();

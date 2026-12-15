@@ -1,4 +1,4 @@
-// Modified by xdyujx for GTA VI (vise-skate), 2026-12-13: a proxy strikes by the host's own motion (`own`), not the solve's carry of it; 2026-12-14: exchange_bound, begins_placed; the approach at the contact points and an overlap deeper than it explains (Approach), the body's own weight, ContactEpisodes; the two-body reduced mass and the body's ground in exchange_bound, a host-driven impact a hit, ground_after_bound; a hit's collision once across its solves (ContactEpisodes); a body's motion its pushes explain (PushEcho) no strike. Apache-2.0, see runtime/NOTICE.
+// Modified by xdyujx for GTA VI (vise-skate), 2026-12-13: a proxy strikes by the host's own motion (`own`), not the solve's carry of it; 2026-12-14: exchange_bound, begins_placed; the approach at the contact points and an overlap deeper than it explains (Approach), the body's own weight, ContactEpisodes; the two-body reduced mass and the body's ground in exchange_bound, a host-driven impact a hit, ground_after_bound; a hit's collision once across its solves (ContactEpisodes), ending when the two part; a body's motion its pushes explain (PushEcho) no strike. Apache-2.0, see runtime/NOTICE.
 //! SkateV: impacts driven by a foreign host's moving bodies (GTA vehicles and
 //! props joining the board/skater solve as attached proxies, skate-host
 //! `host_bodies`), resolved before the shared solve as a two-body rigid
@@ -537,15 +537,19 @@ pub fn begins_placed(approach: Approach) -> bool {
 }
 
 /// The rider's contacts with host bodies (by tag) across consecutive solves.
-/// One lasts while every solve has a contact between the two (a row, pushing
-/// or not); it is judged at its first push, and one that began as a placement
-/// (`begins_placed`) is credited the weights alone until it ends. A hit is one
-/// collision however many solves it spans: the body gets no more over them than
-/// his fastest closing in it explains (`Collision`).
+/// One lasts while every solve has the two touching (`end_solve`); it is judged
+/// at its first push, and one that began as a placement (`begins_placed`) is
+/// credited the weights alone until it ends. A hit is one collision however
+/// many solves it spans: the body gets no more over them than his fastest
+/// closing in it explains (`Collision`). It also ends in a solve where he no
+/// longer closes on the body (he bounced off it): his next push into it is a
+/// collision of its own.
 #[derive(Clone, Debug, Default)]
 pub struct ContactEpisodes {
     placed: std::collections::HashSet<u32>,
     hit: std::collections::HashMap<u32, Collision>,
+    /// Hits he no longer closes on in this solve: they end with it.
+    parting: std::collections::HashSet<u32>,
     last_solve: Option<u64>,
 }
 
@@ -575,6 +579,7 @@ impl ContactEpisodes {
     pub fn forget(&mut self) {
         self.placed.clear();
         self.hit.clear();
+        self.parting.clear();
         self.last_solve = None;
     }
 
@@ -596,6 +601,9 @@ impl ContactEpisodes {
             let weights = Exchange { rider_velocity_change: 0.0, ..*exchange };
             return exchange_bound(impulse, 0.0, &weights);
         }
+        if !(approach.speed > 0.0) && !approach.struck {
+            self.parting.insert(tag);
+        }
         let collision = self.hit.entry(tag).or_default();
         let closing = closing_explains(exchange.rider_mass, exchange.body_mass, approach.speed);
         collision.explained = collision.explained.max(closing);
@@ -607,12 +615,14 @@ impl ContactEpisodes {
         allowed
     }
 
-    /// Ends the solve: the bodies the rider had a contact with in it
-    /// (`in_contact`) stay in contact, every other contact ends.
+    /// Ends the solve: the bodies the rider touched in it (`in_contact`: a row
+    /// that pushed, or a host-driven impact) stay in contact, every other
+    /// contact ends, and so does every hit he no longer closes on.
     pub fn end_solve(&mut self, in_contact: impl IntoIterator<Item = u32>) {
         let in_contact: std::collections::HashSet<u32> = in_contact.into_iter().collect();
+        let parting = std::mem::take(&mut self.parting);
         self.placed.retain(|tag| in_contact.contains(tag));
-        self.hit.retain(|tag, _| in_contact.contains(tag));
+        self.hit.retain(|tag, _| in_contact.contains(tag) && !parting.contains(tag));
     }
 
     pub fn is_placed(&self, tag: u32) -> bool {
