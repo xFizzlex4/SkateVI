@@ -173,7 +173,7 @@ inline File shape_check(const Box& copy, const Box& file, float* gap = nullptr) 
 // The shape_check result a bind keeps. The runtime poses its copy at the latest send its worker processed, which can
 // be older than the send it is boxed against: while the leaf moves nothing is kept, and a refusal is kept only once
 // the leaf stood still for `idle_ms` (every recent send at the same pose), else it is measured again. A match is kept
-// at once: a lagging copy only adds to the gap.
+// at once: a lagging copy moves the whole copy box, which in practice only adds to the gap.
 inline File kept_shape(File measured, bool moving, uint64_t still_ms, uint64_t idle_ms) {
     if (moving) return File::kPending;
     return measured == File::kRefused && still_ms < idle_ms ? File::kPending : measured;
