@@ -137,12 +137,15 @@ pub struct PushEcho {
     /// GTA reported the body before taking the last pushes up: its first report after is somewhere in the swing they
     /// started, not where they started it.
     taken_up_late: bool,
+    /// The host's sample of the body (`Proxies::samples`) last seen, or the one the last pushes were made on: GTA's
+    /// reports up to it tell nothing new.
+    sample: Option<u64>,
 }
 
 impl PushEcho {
-    /// With one tick's pushes `push` on `body`, moving as its rates say before them: the work they do on it,
-    /// J.v + L.w + (|J|^2/m + L.I^-1 L)/2, never leaving less than nothing.
-    pub fn with(self, push: Push, body: &BodySnapshot) -> Self {
+    /// With one tick's pushes `push` on `body`, moving as its rates say in the host's `sample` they were made on: the
+    /// work they do on it, J.v + L.w + (|J|^2/m + L.I^-1 L)/2, never leaving less than nothing.
+    pub fn with(self, push: Push, body: &BodySnapshot, sample: u64) -> Self {
         let inverse_mass = body.inertia.inverse_mass as f64;
         if !(inverse_mass > 0.0 && inverse_mass.is_finite()) || push.is_none() {
             return self;
@@ -151,14 +154,17 @@ impl PushEcho {
         let work = dot(j, v(body.rates.linear_velocity))
             + dot(l, v(body.rates.angular_velocity))
             + 0.5 * (dot(j, j) * inverse_mass + dot(l, mul(&rows(body.rates.world_inverse_inertia), l)));
-        PushEcho { energy: (self.energy as f64 + work).max(0.0) as f32, last_seen: None, taken_up_late: false }
+        PushEcho { energy: (self.energy as f64 + work).max(0.0) as f32, last_seen: None, taken_up_late: false, sample: Some(sample) }
     }
 
-    /// With GTA's report of the body: its `kinetic` energy (`kinetic_energy`), and whether GTA has `taken_up` the
-    /// pushes (no carry of them is left in the solve). Until it has, the report is from before them.
-    pub fn seen(self, kinetic: f32, taken_up: bool) -> Self {
+    /// With GTA's report of the body in the host's `sample`: its `kinetic` energy (`kinetic_energy`), and whether GTA
+    /// has `taken_up` the pushes (no carry of them is left in the solve). Until it has, the report is from before them.
+    pub fn seen(self, kinetic: f32, taken_up: bool, sample: u64) -> Self {
+        if self.sample.is_some_and(|known| sample <= known) {
+            return self;
+        }
         if !taken_up {
-            return PushEcho { last_seen: None, taken_up_late: true, ..self };
+            return PushEcho { last_seen: None, taken_up_late: true, sample: Some(sample), ..self };
         }
         let energy = match self.last_seen {
             Some((last, _)) if last == 0.0 && kinetic == 0.0 => 0.0,
@@ -167,7 +173,7 @@ impl PushEcho {
         };
         // the first report after pushes GTA took up at once is where they started the motion: risen to
         let rising = self.last_seen.map_or(!self.taken_up_late, |(last, _)| kinetic > last);
-        PushEcho { energy, last_seen: Some((kinetic, rising)), ..self }
+        PushEcho { energy, last_seen: Some((kinetic, rising)), sample: Some(sample), ..self }
     }
 
     /// What it holds (J).

@@ -161,12 +161,14 @@ struct Setup {
     again: Option<usize>,
     /// Someone drives the box (`SV_BODY_DRIVEN`).
     driven: bool,
+    /// The solve ticks per GTA sample of the box (the game's frames are this many times slower than the solve's).
+    ticks_per_sample: usize,
 }
 
 /// The carry rides: the free 10 kg box at 6 m/s. Free (no ground support): their reference host (`Host::Following`)
 /// applies the pushes without friction, so a box the solve holds back with its floor's friction would part from it
 /// (with support the lever arms differed by 6 mm, the 6-tick sums by 10.1%). Support has its own tests below.
-const FREE_BOX: Setup = Setup { box_kg: BOX_KG, speed: SPEED, supported: false, lead: 0.0, raise: 0.0, no_reply: false, half_height: BOX_HALF, again: None, driven: false };
+const FREE_BOX: Setup = Setup { box_kg: BOX_KG, speed: SPEED, supported: false, lead: 0.0, raise: 0.0, no_reply: false, half_height: BOX_HALF, again: None, driven: false, ticks_per_sample: 1 };
 
 /// One ride: its ticks, the support contacts' friction coefficient, the solve's period (s), its gravity (m/s^2) and
 /// the board and skater assembly's mass (kg).
@@ -213,6 +215,8 @@ fn ride_with(root: &std::path::Path, ticks: usize, host: Host, setup: Setup) -> 
     // `Host::Sprung`: the box's displacement on its spring (m); its velocity is `velocity`
     let mut sprung = Vec3::ZERO;
     let mut first_push: Option<usize> = None;
+    // GTA's last sample of the box: its velocity (Skate space) and centre
+    let (mut reported, mut reported_centre) = (Vec3::ZERO, centre);
     let mut out = Vec::new();
     let root_at = |s: &Session| crate::coords::from_skate(s.pose().root.w_axis.truncate());
     let mut root = root_at(&s);
@@ -220,16 +224,17 @@ fn ride_with(root: &std::path::Path, ticks: usize, host: Host, setup: Setup) -> 
         if (t == 0 || setup.again == Some(t)) && !matches!(host, Host::DrivenInto) {
             s.queue_velocity_boost((dir * setup.speed).to_array(), false);
         }
-        let reported = crate::coords::to_skate(velocity);
-        let reported_centre = centre;
-        let held = matches!(host, Host::Held) || matches!(host, Host::HeldAfterPush) && pushed;
-        let mut the_box = sized_box_body(centre, Vec3::new(BOX_HALF, BOX_HALF, setup.half_height), velocity, held, setup.box_kg);
-        the_box.no_reply = setup.no_reply;
-        the_box.driven = setup.driven;
-        let bodies = if matches!(host, Host::Absent) { Vec::new() } else { vec![the_box] };
-        let (dynamic, _) = templates.geometry(&bodies);
-        dynamic.install(&mut s);
-        s.set_host_bodies(templates.proxies(&bodies));
+        if t % setup.ticks_per_sample == 0 {
+            (reported, reported_centre) = (crate::coords::to_skate(velocity), centre);
+            let held = matches!(host, Host::Held) || matches!(host, Host::HeldAfterPush) && pushed;
+            let mut the_box = sized_box_body(centre, Vec3::new(BOX_HALF, BOX_HALF, setup.half_height), velocity, held, setup.box_kg);
+            the_box.no_reply = setup.no_reply;
+            the_box.driven = setup.driven;
+            let bodies = if matches!(host, Host::Absent) { Vec::new() } else { vec![the_box] };
+            let (dynamic, _) = templates.geometry(&bodies);
+            dynamic.install(&mut s);
+            s.set_host_bodies(templates.proxies(&bodies));
+        }
         s.tick(Controls::default()).unwrap();
         let (flagged, mine): (Vec<_>, Vec<_>) = s.take_host_impulses().into_iter().filter(|i| i.tag == tag).partition(|i| i.no_reply);
         let sum = |rows: &[skate_host::bridge::HostImpulse]| {
@@ -610,7 +615,7 @@ fn landing_on_supported_light_box_holds_rider() {
 #[ignore = "needs SKATEV_DATA_ROOT"]
 fn support_only_where_the_rider_reaches_the_box() {
     let root = crate::skate_data_root();
-    let setup = Setup { box_kg: LIGHT_KG, speed: PUSH_SPEED, supported: true, lead: 0.0, raise: 0.0, no_reply: false, half_height: BOX_HALF, again: None, driven: false };
+    let setup = Setup { box_kg: LIGHT_KG, speed: PUSH_SPEED, supported: true, lead: 0.0, raise: 0.0, no_reply: false, half_height: BOX_HALF, again: None, driven: false, ticks_per_sample: 1 };
     let run = with_riding_mask(|| ride_with(&root, 80, Host::Lagging, setup));
     print("supported box", &run.ticks);
     let idle: Vec<usize> = run
@@ -681,7 +686,7 @@ fn gravity_misses(run: &Run) -> (usize, Vec<(usize, f32)>) {
 #[ignore = "needs SKATEV_DATA_ROOT"]
 fn struck_prop_supported_on_the_strike_tick() {
     let root = crate::skate_data_root();
-    let setup = Setup { box_kg: LIGHT_KG, speed: SPEED, supported: true, lead: STRIKE_LEAD, raise: 0.0, no_reply: false, half_height: BOX_HALF, again: None, driven: false };
+    let setup = Setup { box_kg: LIGHT_KG, speed: SPEED, supported: true, lead: STRIKE_LEAD, raise: 0.0, no_reply: false, half_height: BOX_HALF, again: None, driven: false, ticks_per_sample: 1 };
     // The second ride starts the box at `DRIVEN_FROM_Y`: its first impacts (from a touch) leave the box's carry with an
     // upward velocity (before gravity acted on carried props: +0.76 m/s, the box 0.21 m up by tick 39).
     let (run, touched) = with_riding_mask(|| {
@@ -732,7 +737,7 @@ const RAISE_M: f32 = 0.1;
 #[ignore = "needs SKATEV_DATA_ROOT"]
 fn carried_prop_off_the_static_world_does_not_sink() {
     let root = crate::skate_data_root();
-    let setup = Setup { box_kg: LIGHT_KG, speed: SPEED, supported: true, lead: 0.0, raise: RAISE_M, no_reply: false, half_height: BOX_HALF, again: None, driven: false };
+    let setup = Setup { box_kg: LIGHT_KG, speed: SPEED, supported: true, lead: 0.0, raise: RAISE_M, no_reply: false, half_height: BOX_HALF, again: None, driven: false, ticks_per_sample: 1 };
     let run = with_riding_mask(|| ride_with(&root, 60, Host::Lagging, setup));
     print("the box resting off the static world", &run.ticks);
     let (down, up) = run.ticks.iter().filter_map(|k| k.carry).map(|c| c.velocity[1]).fold((0.0f32, 0.0f32), |(d, u), v| (d.min(v), u.max(v)));
@@ -767,7 +772,7 @@ fn predicted_push(run: &[Tick], t: usize) -> f32 {
 #[ignore = "needs SKATEV_DATA_ROOT"]
 fn pushing_supported_box_meets_friction() {
     let root = crate::skate_data_root();
-    let setup = Setup { box_kg: LIGHT_KG, speed: PUSH_SPEED, supported: true, lead: 0.0, raise: 0.0, no_reply: false, half_height: BOX_HALF, again: None, driven: false };
+    let setup = Setup { box_kg: LIGHT_KG, speed: PUSH_SPEED, supported: true, lead: 0.0, raise: 0.0, no_reply: false, half_height: BOX_HALF, again: None, driven: false, ticks_per_sample: 1 };
     let (supported, free) = with_riding_mask(|| {
         (ride_with(&root, 80, Host::Lagging, setup), ride_with(&root, 80, Host::Lagging, Setup { supported: false, ..setup }))
     });
@@ -1075,10 +1080,21 @@ fn light_box_momentum_is_not_yet_taken_from_the_rider() {
 #[test]
 #[ignore = "needs SKATEV_DATA_ROOT"]
 fn a_parked_car_rocking_back_from_the_riders_pushes_never_strikes_him() {
+    parked_car_rocking_back_never_strikes_him(1);
+}
+
+/// The same at 30 fps: each of GTA's samples of the car is seen on two solve ticks.
+#[test]
+#[ignore = "needs SKATEV_DATA_ROOT"]
+fn a_parked_car_rocking_back_at_half_the_solve_rate_never_strikes_him() {
+    parked_car_rocking_back_never_strikes_him(2);
+}
+
+fn parked_car_rocking_back_never_strikes_him(ticks_per_sample: usize) {
     // Arrange
     let root = crate::skate_data_root();
     let again = 105;
-    let parked = Setup { box_kg: 1530.0, speed: 3.0, supported: true, again: Some(again), ..FREE_BOX };
+    let parked = Setup { box_kg: 1530.0, speed: 3.0, supported: true, again: Some(again), ticks_per_sample, ..FREE_BOX };
 
     // Act
     let run = with_riding_mask(|| ride_with(&root, 180, Host::Sprung, parked));

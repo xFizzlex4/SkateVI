@@ -122,6 +122,9 @@ pub struct HostImpactLog {
 #[derive(Default)]
 pub(crate) struct Proxies {
     pub inputs: Vec<HostBody>,
+    /// The host's samples of `inputs` so far (`set_host_bodies`): the solve runs as many ticks on one as fit in its
+    /// frame, and only a new one is new motion from GTA.
+    pub samples: u64,
     pub bodies: Vec<BodySnapshot>,
     /// Attached index of `bodies[0]` in the current solve.
     pub base: usize,
@@ -394,7 +397,7 @@ impl Proxies {
             let mut reported = *b;
             reported.rates.linear_velocity = Vector3::new(h.linear_velocity[0], h.linear_velocity[1], h.linear_velocity[2]);
             reported.rates.angular_velocity = Vector3::new(h.angular_velocity[0], h.angular_velocity[1], h.angular_velocity[2]);
-            self.echo.insert(h.tag, e.seen(kinetic_energy(&reported), !self.struck.contains_key(&h.tag)));
+            self.echo.insert(h.tag, e.seen(kinetic_energy(&reported), !self.struck.contains_key(&h.tag), self.samples));
         }
         self.pushes.clear();
         self.pushes.resize(self.bodies.len(), Push::default());
@@ -898,7 +901,7 @@ impl Proxies {
             let mut before = self.bodies[proxy];
             (before.rates.linear_velocity, before.rates.angular_velocity) = self.before_tick[proxy];
             let echo = self.echo.entry(h.tag).or_default();
-            *echo = echo.with(*push, &before);
+            *echo = echo.with(*push, &before, self.samples);
         }
         // The rows' pushes move a struck movable body in the solve as well.
         // Linear only, as for characters: the proxy has no ground under it in

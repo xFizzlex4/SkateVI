@@ -144,7 +144,7 @@ fn only_the_hosts_own_motion_strikes() {
 
 /// The echo of one tick's push `impulse` on `body` where the rider meets it in `scene` (its point on the body).
 fn pushed(body: &BodySnapshot, impulse: Vector3, contact: &BoardCollision) -> PushEcho {
-    PushEcho::default().with(Push::default().add(impulse, contact.contact.position_on_b, body.rates.position), body)
+    PushEcho::default().with(Push::default().add(impulse, contact.contact.position_on_b, body.rates.position), body, 0)
 }
 
 #[test]
@@ -188,7 +188,7 @@ fn aligned_rows_in_one_tick_are_one_push() {
     let rows = (0..4).fold(Push::default(), |push, _| {
         push.add(Vector3::new(-233.8 / 4.0, 0.0, 0.0), c_parked.contact.position_on_b, parked.rates.position)
     });
-    let echo = PushEcho::default().with(rows, &parked);
+    let echo = PushEcho::default().with(rows, &parked, 0);
     let rebound = Vector3::new(233.8 / 1200.0, 0.0, 0.0);
     let (mut walking, rocking, c_rocking) = scene(Vector3::new(-1.0, 0.0, 0.0), rebound, 0.0);
 
@@ -222,17 +222,24 @@ fn a_push_against_its_swing_takes_the_echo_back_out() {
     let (_, swinging_back, c_swinging) = scene(Vector3::ZERO, Vector3::new(233.8 / 1200.0, 0.0, 0.0), 0.0);
 
     // Act: he stops it with the same push
-    let stopped = echo.with(Push::default().add(Vector3::new(-233.8, 0.0, 0.0), c_swinging.contact.position_on_b, swinging_back.rates.position), &swinging_back);
+    let stopped = echo.with(Push::default().add(Vector3::new(-233.8, 0.0, 0.0), c_swinging.contact.position_on_b, swinging_back.rates.position), &swinging_back, 1);
 
     // Assert: the energy it held came back to him
     assert!(echo.energy() > 20.0 && stopped.energy().abs() < 1e-2, "{echo:?} then {stopped:?}");
 }
 
-/// The share of `echo`'s energy it holds after each of GTA's `reports` (kinetic energy as a share of it, taken up).
+/// The share of `echo` (pushed in the host's sample 0) it holds after each of GTA's `reports` (kinetic energy as a
+/// share of its energy, taken up), each a new sample.
 fn held_after(echo: PushEcho, reports: &[(f32, bool)]) -> Vec<f32> {
+    held_after_samples(echo, &reports.iter().enumerate().map(|(i, &(kinetic, taken_up))| (kinetic, taken_up, i as u64 + 1)).collect::<Vec<_>>())
+}
+
+/// The share of `echo` it holds after each of `reports` (kinetic energy as a share of its energy, taken up, the host's
+/// sample).
+fn held_after_samples(echo: PushEcho, reports: &[(f32, bool, u64)]) -> Vec<f32> {
     let given = echo.energy();
-    reports.iter().scan(echo, |e, &(kinetic, taken_up)| {
-        *e = e.seen(kinetic * given, taken_up);
+    reports.iter().scan(echo, |e, &(kinetic, taken_up, sample)| {
+        *e = e.seen(kinetic * given, taken_up, sample);
         Some(e.energy() / given)
     }).collect()
 }
@@ -269,6 +276,24 @@ fn an_echo_gta_took_up_late_waits_for_a_peak_it_was_shown() {
     // Assert
     let expected = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.9];
     assert!(held.iter().zip(expected).all(|(h, e)| (h - e).abs() < 1e-4), "{held:?}");
+}
+
+#[test]
+fn an_echo_seen_on_every_solve_tick_of_a_sample_drains_as_if_seen_once() {
+    // Arrange: the game runs at half the solve's rate, so each of GTA's samples is seen on two solve ticks; the first
+    // is the one the push was made on; the car's swing rises to 90% and falls back
+    let swing = [(0.0, true), (0.3, true), (0.6, true), (0.9, true), (0.7, true)];
+    let each_twice: Vec<(f32, bool, u64)> =
+        std::iter::once((0.0, true, 0)).chain(swing.iter().enumerate().flat_map(|(i, &(k, up))| [(k, up, i as u64 + 1); 2])).collect();
+
+    // Act
+    let held = held_after_samples(parked_car_pushed(), &each_twice);
+
+    // Assert: it holds what the samples seen once leave (here: all, until the swing's peak at 90% is past)
+    let once = held_after(parked_car_pushed(), &swing);
+    let at_sample_ends: Vec<f32> = held.iter().skip(2).step_by(2).copied().collect();
+    assert_eq!(at_sample_ends, once, "every tick: {held:?}");
+    assert!((once[once.len() - 1] - 0.9).abs() < 1e-4, "{once:?}");
 }
 
 #[test]

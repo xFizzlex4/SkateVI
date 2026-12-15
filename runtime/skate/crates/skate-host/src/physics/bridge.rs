@@ -491,6 +491,7 @@ impl Session {
     /// sample keep colliding as moving static geometry.
     pub fn set_host_bodies(&mut self, bodies: Vec<super::host_bodies::HostBody>) {
         self.physics.host_bodies.inputs = bodies;
+        self.physics.host_bodies.samples += 1;
     }
     /// SkateV contact exchange: impulses the board/skater applied to host
     /// entities since the last call (Skate space). Each is returned once.
