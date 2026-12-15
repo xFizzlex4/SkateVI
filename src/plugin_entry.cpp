@@ -5223,14 +5223,36 @@ std::string test_command(const mini_json::Value& c) {
 // so GTA never sees the stop chord's LB and brings up no phone. A phone of ours that comes up anyway gets a few shut
 // ticks, then CLEAR_PED_SECONDARY_TASK. Called after every stop path of the tick (chord, skate_tick, bail), so the
 // stop's own frame is shut too.
+//
+// "stop timeline" lines put every candidate trigger of the stuck phone on one clock (GetTickCount64, ms since the
+// stop): LB / d-pad releases, GTA's camera handed back, the latch letting go, the phone opening.
+constexpr uint64_t kStopTimelineMs = 15000;  // past the 10 s cap and the window after it
 void phone_tick(uint16_t raw_buttons, ULONGLONG now, bool game_already_shut) {
     using namespace phone_latch;
     const Plugin& p = *g;
     const bool on_foot = p.skate == SkateState::off;
     const bool held_before = g_phone_latch.holds();
     const bool latch_holds = step(g_phone_latch, now, raw_buttons);
-    if (held_before && !latch_holds)
-        LOGI("phone latch: %s, %llu ms after the stop", phase_name(g_phone_latch.phase), elapsed_ms(g_phone_latch.armed_ms, now));
+    const uint64_t since_stop = elapsed_ms(g_phone_latch.armed_ms, now);
+    const bool timeline_open = on_foot && g_phone_latch.phase != Phase::idle && since_stop < kStopTimelineMs;
+    if (timeline_open) {
+        constexpr struct {
+            uint16_t bit;
+            const char* name;
+        } kReleaseNames[] = {{kLb, "LB"}, {kDpadUp, "d-pad up"}, {kDpadDown, "d-pad down"}, {kDpadLeft, "d-pad left"},
+                             {kDpadRight, "d-pad right"}};
+        for (const auto& b : kReleaseNames)
+            if (g_phone_latch.released_now & b.bit) LOGI("stop timeline: +%llu ms %s released", since_stop, b.name);
+    }
+    static uint64_t camera_handback_seen = 0;
+    const uint64_t camera_handback = camera::old_camera_destroyed_ms();
+    if (camera_handback != camera_handback_seen) {
+        camera_handback_seen = camera_handback;
+        if (timeline_open)
+            LOGI("stop timeline: +%llu ms GTA's camera handed back (old script camera destroyed)",
+                 elapsed_ms(g_phone_latch.armed_ms, camera_handback));
+    }
+    if (held_before && !latch_holds) LOGI("stop timeline: +%llu ms latch %s", since_stop, phase_name(g_phone_latch.phase));
     const bool ours = on_foot && phone_is_ours(g_phone_latch, now);
 
     static int prev_phone = -2;
@@ -5250,6 +5272,8 @@ void phone_tick(uint16_t raw_buttons, ULONGLONG now, bool game_already_shut) {
                      c.return_bool(0);
     }
     const char* task_text = !ped.valid() ? "not asked" : phone_task ? "running" : "none";
+    if (phone_changed && timeline_open)
+        LOGI("stop timeline: +%llu ms phone %s (%s)", since_stop, ph ? "OPENED" : "closed", ours ? "ours" : "not ours");
     if (phone_changed) {
         const bool user_up = last_up_ms && now - last_up_ms < 400;
         const bool stopped = on_foot && g_phone_latch.phase != Phase::idle;
@@ -5562,8 +5586,8 @@ void tick_body() {
     fall_guard_restart_tick();  // 0.6.0
     bail::tick();               // 2026-12-09 bail handoff: ragdoll -> settle -> remount
     life_tick();                // 2026-12-09 lifecycle: state readback, logged on change
-    phone_tick(raw_pad.buttons, now, game_shut_by_card);
     camera::idle_tick(p.skate != SkateState::off);  // 2026-12-09 lifecycle: deferred DESTROY_CAM, vignette prewarm
+    phone_tick(raw_pad.buttons, now, game_shut_by_card);
     if (p.skate == SkateState::off && !bail::active()) board::prewarm();  // 2026-12-09 lifecycle: image + model
     {  // stage B body pose (pose.cpp): natives here, the rest in pose.cpp / the hook
         if (r & kRPoseHookTest) pose::request_test();
