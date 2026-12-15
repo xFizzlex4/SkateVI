@@ -1,4 +1,4 @@
-// Modified by xdyujx for GTA VI (vise-skate), 2026-12-14 (task 8): dumps take the moving geometry (mesh with edge data, volumes as their probe triangles).
+// Modified by xdyujx for GTA VI (vise-skate), 2026-12-14 (task 8): dumps take the moving geometry (mesh with edge data, volumes as their probe triangles); stops and bails beside a prop or car have their own dumps.
 //! Grind / bail diagnostics: what the installed collision holds where a grind starts or ends, or where the
 //! skater bails. Written to the log on those events only (a few per minute), from a snapshot of each installed area.
 use bevy_math::Vec3;
@@ -150,17 +150,18 @@ pub(crate) fn closest(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
 
 impl Snapshot {
     /// Writes the triangles within `r` of `p` (GTA space, as OBJ faces) and the rails passing within `r` (as OBJ
-    /// lines) to `<log dir>/diag/<what>-<tick>.obj`, at most DUMPS_MAX per session. Returns the file name.
+    /// lines) to `<log dir>/diag/<event>-<tick>.obj`, within the session's `DumpBudgets`. Returns the file name.
     /// `dynamic`: the host's moving geometry (props, vehicles; Skate space, `dynamic_triangles`: mesh triangles and the
     /// volumes' probe triangles), written after the static ones under `# dynamic <mesh | volume> tag <entity tag>`: a
     /// stop can come from a prop loading beside it, which a static-only dump cannot show.
-    pub fn dump_obj(&self, p: Vec3, r: f32, what: &str, tick: u64, dynamic: &crate::dynamic::Geometry) -> Option<String> {
+    pub fn dump_obj(&self, p: Vec3, r: f32, event: DumpEvent, tick: u64, dynamic: &crate::dynamic::Geometry) -> Option<String> {
         use std::io::Write;
         let dir = DIR.get()?.join("diag");
-        if DUMPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= DUMPS_MAX {
+        if !BUDGETS.take(event, moving_geometry_within(dynamic, p, MOVING_GEOMETRY_NEAR)) {
             return None;
         }
         std::fs::create_dir_all(&dir).ok()?;
+        let what = event.name();
         let name = format!("{what}-{tick}.obj");
         let mut f = std::io::BufWriter::new(std::fs::File::create(dir.join(&name)).ok()?);
         writeln!(f, "# vise-skate diag: {what} at ({:.3}, {:.3}, {:.3}) GTA space, radius {r}", p.x, p.y, p.z).ok()?;
@@ -212,8 +213,58 @@ impl Snapshot {
     }
 }
 
-const DUMPS_MAX: usize = 30;
-static DUMPED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// What a dump is written for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DumpEvent {
+    Grind,
+    Stop,
+    Bail,
+}
+
+impl DumpEvent {
+    fn name(self) -> &'static str {
+        match self {
+            DumpEvent::Grind => "grind",
+            DumpEvent::Stop => "stop",
+            DumpEvent::Bail => "bail",
+        }
+    }
+}
+
+/// How close (m) a prop or car must be for a stop or bail to count as one beside it.
+pub const MOVING_GEOMETRY_NEAR: f32 = 2.0;
+
+/// Dumps per session: one budget every event shares, and one for stops and bails beside a prop or car, which grind
+/// entries (many a minute) would otherwise use up before such an episode comes.
+struct DumpBudgets {
+    shared: std::sync::atomic::AtomicUsize,
+    beside_moving: std::sync::atomic::AtomicUsize,
+}
+
+impl DumpBudgets {
+    const EACH: usize = 30;
+
+    const fn new() -> Self {
+        DumpBudgets { shared: std::sync::atomic::AtomicUsize::new(0), beside_moving: std::sync::atomic::AtomicUsize::new(0) }
+    }
+
+    /// Takes one dump for `event` from its budget; false when that budget is used up.
+    fn take(&self, event: DumpEvent, moving_geometry_near: bool) -> bool {
+        let budget = if event != DumpEvent::Grind && moving_geometry_near { &self.beside_moving } else { &self.shared };
+        budget.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < Self::EACH
+    }
+}
+
+static BUDGETS: DumpBudgets = DumpBudgets::new();
+
+/// Whether any of the host's moving geometry (`dynamic_triangles`) lies within `r` of `p` (GTA space).
+pub fn moving_geometry_within(g: &crate::dynamic::Geometry, p: Vec3, r: f32) -> bool {
+    let q = crate::coords::to_skate(p);
+    dynamic_triangles(g).iter().any(|(t, ..)| {
+        let [a, b, c] = t.map(Vec3::from_array);
+        (closest(q, a, b, c) - q).length() <= r
+    })
+}
 static DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
 
 /// The runtime log's folder: dumps go to its `diag` subfolder.
@@ -257,6 +308,34 @@ mod tests {
         let g = s.ground_near(Vec3::new(4.2, 0.0, 1.0), 0.5);
         assert!(g.starts_with("1 triangles within 0.5 m: 0 floor, 0 sloped, 1 steep"), "{g}");
         assert!(s.rails_near(Vec3::new(10.0, 0.0, 1.0), 1.0).starts_with("0 rails"));
+    }
+
+    fn car_side_at(x: f32) -> crate::dynamic::Geometry {
+        let side = [Vec3::new(x, -2.0, 0.0), Vec3::new(x, 2.0, 0.0), Vec3::new(x, 0.0, 1.5)].map(|v| crate::coords::to_skate(v).to_array());
+        crate::dynamic::Geometry {
+            triangles: vec![crate::dynamic::DynTri { v: side, tag: 0x11a3, surface: 0, edge_cos: [0.0; 3], flags: 0 }],
+            volumes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_stop_beside_a_car_gets_a_dump_after_grinds_used_theirs() {
+        // Arrange: every dump the grinds and the other events share is taken
+        let budgets = DumpBudgets::new();
+        while budgets.take(DumpEvent::Grind, false) {}
+        let (rider, car) = (Vec3::new(0.0, 0.0, 0.5), car_side_at(1.2));
+
+        // Act
+        let car_is_near = moving_geometry_within(&car, rider, MOVING_GEOMETRY_NEAR);
+        let stop_beside_car = budgets.take(DumpEvent::Stop, car_is_near);
+        let bail_in_the_open = budgets.take(DumpEvent::Bail, moving_geometry_within(&car_side_at(4.0), rider, MOVING_GEOMETRY_NEAR));
+        let grind_beside_car = budgets.take(DumpEvent::Grind, car_is_near);
+
+        // Assert
+        assert!(car_is_near);
+        assert!(stop_beside_car, "a stop beside a car has its own dumps");
+        assert!(!bail_in_the_open, "a bail with nothing moving near shares the grinds' dumps");
+        assert!(!grind_beside_car, "a grind shares them wherever it is");
     }
 }
 

@@ -1953,7 +1953,7 @@ fn run(
                     grind_from = Some((snap.tick as u64, snap.root));
                     if let Some(d) = crate::diag::current() {
                         log(&format!("grind entry rails: {}", d.rails_near(snap.root, 1.0)));
-                        if let Some(f) = d.dump_obj(snap.root, 5.0, "grind", snap.tick as u64, &latest_dynamic) {
+                        if let Some(f) = d.dump_obj(snap.root, 5.0, crate::diag::DumpEvent::Grind, snap.tick as u64, &latest_dynamic) {
                             log(&format!("grind entry: collision within 5 m written to diag\\{f}"));
                         }
                     }
@@ -2049,7 +2049,7 @@ fn run(
                     if let Some(d) = crate::diag::current() {
                         log(&format!("bail ground: {}", d.ground_near(snap.root, 0.6)));
                         log(&format!("bail rails: {}", d.rails_near(snap.root, 1.0)));
-                        if let Some(f) = d.dump_obj(snap.root, 5.0, "bail", snap.tick as u64, &latest_dynamic) {
+                        if let Some(f) = d.dump_obj(snap.root, 5.0, crate::diag::DumpEvent::Bail, snap.tick as u64, &latest_dynamic) {
                             log(&format!("bail: collision within 5 m written to diag\\{f}"));
                         }
                     }
@@ -2119,7 +2119,7 @@ fn run(
                     }
                     let list: Vec<String> = near.iter().map(|(t, k, d)| format!("{t:08x}: {k} triangles, nearest {d:.2} m")).collect();
                     log(&format!("stop props/cars within 1 m: {}", if list.is_empty() { "none".to_string() } else { list.join("; ") }));
-                    if let Some(f) = d.dump_obj(snap.root, 5.0, "stop", snap.tick as u64, &latest_dynamic) {
+                    if let Some(f) = d.dump_obj(snap.root, 5.0, crate::diag::DumpEvent::Stop, snap.tick as u64, &latest_dynamic) {
                         log(&format!("stop: collision within 5 m written to diag\\{f}"));
                     }
                 }
