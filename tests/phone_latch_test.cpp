@@ -138,12 +138,66 @@ void a_new_stop_arms_the_latch_again() {
     CHECK(held_past_first_cap);
 }
 
-void a_phone_is_ours_while_the_latch_holds() {
+void a_phone_is_ours_just_after_the_stop() {
     Latch l;
     arm(l, 0);
-    step(l, 0, kLb);
+    const Run r = hold_for(l, 0, kLb, 40);  // ~640 ms, LB still down
 
-    CHECK(phone_is_ours(l, 0));
+    CHECK(phone_is_ours(l, r.now));
+}
+
+void a_phone_late_in_a_long_latch_is_not_ours() {
+    Latch l;
+    arm(l, 0);
+    const Run r = hold_for(l, 0, kLb, 300);  // ~4.8 s, LB still down: an incoming call, not the stop
+
+    CHECK(r.held);
+    CHECK(!phone_is_ours(l, r.now));
+}
+
+void lb_held_through_the_cap_opens_the_window_at_its_release() {
+    Latch l;
+    arm(l, 0);
+    Run r = hold_for(l, 0, kLb, 700);  // ~11.2 s: capped at 10 s, LB still down
+    const bool held_after_cap = r.held;
+    const bool ours_before_release = phone_is_ours(l, r.now);
+
+    r = hold_for(l, r.now, kNone, 1);
+    const uint64_t released_at = r.now - kTickMs;
+
+    CHECK(!held_after_cap);
+    CHECK(l.phase == Phase::capped);
+    CHECK(!ours_before_release);
+    CHECK(phone_is_ours(l, released_at + kLateOpenWindowMs - 1));
+    CHECK(!phone_is_ours(l, released_at + kLateOpenWindowMs));
+}
+
+void a_press_after_the_capped_release_makes_the_phone_the_users() {
+    Latch l;
+    arm(l, 0);
+    Run r = hold_for(l, 0, kLb, 700);
+    r = hold_for(l, r.now, kNone, 2);
+
+    r = hold_for(l, r.now, kDpadUp, 1);
+
+    CHECK(!phone_is_ours(l, r.now));
+}
+
+void the_latch_reports_each_watched_release() {
+    Latch l;
+    arm(l, 0);
+    step(l, 0, kLb | kDpadLeft | 0x1000);
+
+    step(l, 16, kLb);
+    const uint16_t first = l.released_now;
+    step(l, 32, kNone);
+    const uint16_t second = l.released_now;
+    step(l, 48, kNone);
+    const uint16_t none = l.released_now;
+
+    CHECK(first == kDpadLeft);
+    CHECK(second == kLb);
+    CHECK(none == 0);
 }
 
 void a_phone_is_ours_shortly_after_release_with_no_new_press() {
@@ -203,6 +257,18 @@ void the_closer_keeps_shut_then_clears_the_task_once_then_gives_up() {
     CHECK(give_ups == 1);
 }
 
+void the_closer_keeps_going_once_engaged_after_the_window_closes() {
+    Closer c;
+    const CloseAct first = step(c, /*phone_up=*/true, /*ours=*/true);
+    int clears = 0;
+
+    for (int tick = 2; tick <= kShutTicksBeforeClear + 1; ++tick) clears += step(c, true, /*ours=*/false) == CloseAct::clear_task;
+
+    CHECK(first == CloseAct::keep_shut);
+    CHECK(clears == 1);
+    CHECK(c.engaged);
+}
+
 void the_closer_stops_when_the_phone_closes() {
     Closer c;
     step(c, true, true);
@@ -228,12 +294,17 @@ int main() {
     the_cap_lets_go_while_lb_is_still_held();
     a_stop_stamped_after_the_ticks_clock_does_not_trip_the_cap();
     a_new_stop_arms_the_latch_again();
-    a_phone_is_ours_while_the_latch_holds();
+    a_phone_is_ours_just_after_the_stop();
+    a_phone_late_in_a_long_latch_is_not_ours();
+    lb_held_through_the_cap_opens_the_window_at_its_release();
+    a_press_after_the_capped_release_makes_the_phone_the_users();
+    the_latch_reports_each_watched_release();
     a_phone_is_ours_shortly_after_release_with_no_new_press();
     a_dpad_up_press_after_release_opens_the_users_own_phone();
     a_phone_is_not_ours_when_the_latch_was_never_armed();
     the_closer_ignores_a_phone_that_is_not_ours();
     the_closer_keeps_shut_then_clears_the_task_once_then_gives_up();
+    the_closer_keeps_going_once_engaged_after_the_window_closes();
     the_closer_stops_when_the_phone_closes();
     if (g_fail) {
         std::printf("phone_latch_test: %d check(s) failed\n", g_fail);
