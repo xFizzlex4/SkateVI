@@ -36,10 +36,6 @@ int main() {
     CHECK(body_flags(Facts{false, false, false, false, 12.0f}) == 0);                            // free prop
     CHECK(body_flags(Facts{false, false, false, false, 1530.0f, true}) == SV_BODY_DRIVEN);       // someone at the wheel
     CHECK(body_flags(Facts{false, false, true, false, 1530.0f, true}) == (SV_BODY_NO_REPLY | SV_BODY_DRIVEN));
-    // the driver seat's read (IS_VEHICLE_SEAT_FREE(vehicle, -1)): a read that failed says nothing of a driver
-    CHECK(propstate::driver_seat_taken(true, false));
-    CHECK(!propstate::driver_seat_taken(true, true));
-    CHECK(!propstate::driver_seat_taken(false, false));
     // the mass is read again when the shape key changes (a piece broke off: a different mass), never estimated
     using propstate::MassKey;
     const MassKey read{7u, 0u, 1u, 2u};

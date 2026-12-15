@@ -26,11 +26,6 @@ inline uint32_t body_flags(const Facts& f) {
     return fl;
 }
 
-// Someone sits in a vehicle's driver seat, from IS_VEHICLE_SEAT_FREE(vehicle, -1): whether the call was `read`, and
-// its answer. A read that failed says nothing of a driver: the vehicle keeps the echo of the rider's pushes a parked
-// one has.
-inline bool driver_seat_taken(bool read, bool seat_free) { return read && !seat_free; }
-
 // The plugin's record of a model's live shape (read from GTA memory), from sv_note_prop_entity's answer (not 0, off):
 // kMemRetry (not read yet: another object of the model is offered), kMemNoShape (settled without one), kMemNoCollision
 // (read: no part people collide with, so the runtime gives its objects no collision and no box; not offered again) or
