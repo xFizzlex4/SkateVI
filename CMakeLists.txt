@@ -84,6 +84,7 @@ add_library(vise_skate_asi SHARED
     src/skate_data.cpp      # 2026-12-09 runtime-data: thumbnails / ramp models / park rails read from data_dir at startup
     src/test_bridge.cpp     # 2026-12-10 test bridge: local pipe for test tools (ini test_bridge=1, default off)
     src/stats.cpp           # 2026-12-11 live stats: one JSON record a second for tools/debug-view (writer thread)
+    src/ps_pad.cpp          # 2026-12-13: PS5 DualSense / PS4 DualShock 4 over raw HID (reader thread)
 )
 
 if(TARGET vise::sdk)
@@ -231,6 +232,13 @@ if(VISE_SKATE_TESTS)
         target_compile_options(stats_test PRIVATE /W4 /permissive- /utf-8 /EHsc)
     endif()
     add_test(NAME stats_test COMMAND stats_test)
+    # 2026-12-13 PlayStation pads: report parsing for DualSense / DualShock 4, USB and Bluetooth (ps_pad.cpp)
+    add_executable(ps_pad_test tests/ps_pad_test.cpp src/ps_pad.cpp)
+    target_compile_features(ps_pad_test PRIVATE cxx_std_20)
+    if(MSVC)
+        target_compile_options(ps_pad_test PRIVATE /W4 /permissive- /utf-8 /EHsc)
+    endif()
+    add_test(NAME ps_pad_test COMMAND ps_pad_test)
 endif()
 
 add_custom_command(TARGET vise_skate_asi POST_BUILD

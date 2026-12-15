@@ -106,6 +106,7 @@
 #include "forge.hpp"          // 2026-12-09 forge: the park editor (notes/2026-12-09-park-editor.md)
 #include "ramps.hpp"          // 2026-12-09 ramps: placeable ramps / ledges / rails (notes/2026-12-09-ramps.md)
 #include "skate_data.hpp"     // 2026-12-09 runtime-data: thumbnails / ramp models / park rails read from data_dir
+#include "ps_pad.hpp"         // DualSense / DualShock 4 over raw HID (no Steam / SDL needed)
 #include "test_bridge.hpp"    // 2026-12-10 test bridge: local pipe for test tools (ini test_bridge=1, default off)
 #include "test_bridge_core.hpp"
 #include "stats.hpp"          // 2026-12-11 live stats: one record a second for tools/debug-view
@@ -559,7 +560,7 @@ struct PadReader {
     using NameForIdFn = const char*(__cdecl*)(uint32_t);
     using XGetStateFn = DWORD(WINAPI*)(DWORD, XINPUT_STATE*);
 
-    bool want_sdl = true, want_x = true;
+    bool want_sdl = true, want_x = true, want_hid = true;
     HMODULE sdl = nullptr;
     WasInitFn was_init = nullptr;
     GetGamepadsFn get_gamepads = nullptr;
@@ -583,8 +584,10 @@ struct PadReader {
     std::string last_logged;
 
     void init(const std::string& mode) {
-        want_sdl = mode != "xinput";
-        want_x = mode != "sdl";
+        want_sdl = mode != "xinput" && mode != "hid";
+        want_x = mode != "sdl" && mode != "hid";
+        want_hid = mode == "auto" || mode == "hid";  // PlayStation pads read directly
+        if (want_hid) pspad::start();
         if (want_x) {
             HMODULE x = GetModuleHandleW(L"xinput1_4.dll");
             if (!x) x = LoadLibraryW(L"xinput1_4.dll");  // VISE's proxy when present (bin\xinput1_4.dll)
@@ -649,6 +652,31 @@ struct PadReader {
 
     static int16_t flip(int16_t v) { return v == -32768 ? int16_t(32767) : static_cast<int16_t>(-v); }
 
+    // a DualSense / DualShock 4 read straight from HID (ps_pad.cpp), already in the XInput layout.
+    bool read_hid(SvPad& p) {
+        pspad::State s;
+        if (!want_hid || !pspad::latest(s)) return false;
+        source = "PlayStation (HID)";
+        p.connected = 1;
+        p.buttons = s.buttons;
+        p.left_trigger = s.left_trigger;
+        p.right_trigger = s.right_trigger;
+        p.left_x = s.left_x;
+        p.left_y = s.left_y;
+        p.right_x = s.right_x;
+        p.right_y = s.right_y;
+        return true;
+    }
+
+    // The pad's family, for button names ("PlayStation" or "Xbox"): SDL's name, or the HID reader.
+    bool playstation() const {
+        if (std::strcmp(source, "PlayStation (HID)") == 0) return true;
+        if (std::strcmp(source, "SDL3") != 0) return false;
+        for (const char* k : {"DualSense", "DualShock", "PS5", "PS4", "PlayStation", "Wireless Controller"})
+            if (gp_name.find(k) != std::string::npos) return true;
+        return false;
+    }
+
     SvPad read() {
         const ULONGLONG now = GetTickCount64();
         SvPad p{};
@@ -678,6 +706,7 @@ struct PadReader {
                 for (DWORD i = 0; i < XUSER_MAX_COUNT && !ok; ++i)
                     if (xget(i, &st) == ERROR_SUCCESS) ok = true, x_slot = i;
             }
+            if (!ok) read_hid(p);  // no XInput pad: a PlayStation pad over HID, if any
             if (ok) {
                 p.connected = 1;
                 p.buttons = st.Gamepad.wButtons;
@@ -688,9 +717,10 @@ struct PadReader {
                 p.right_x = st.Gamepad.sThumbRX;
                 p.right_y = st.Gamepad.sThumbRY;
             }
-        } else {
+        } else if (!read_hid(p)) {
             source = "none";
         }
+        if (want_hid) pspad::set_wanted(!p.connected || std::strcmp(source, "PlayStation (HID)") == 0);
         testbridge::apply_pad(p);  // 2026-12-10 test bridge: `pad` override (no-op unless enabled and active)
         SvPad cmp = p;
         cmp.packet = last.packet;
@@ -5200,6 +5230,16 @@ void tick_body() {
     // 2026-12-09 forge: while the park editor runs (or its buttons are still down after it closed) it gets the raw
     // pad; every other reader (chords, menus, Skate, probes) sees a neutral pad
     const SvPad raw_pad = p.pad.read();
+    {  // say which pad is read when that changes (SDL3 / XInput / PlayStation over HID)
+        std::string who = std::string(p.pad.source) + (raw_pad.connected ? "" : " (none)");
+        if (std::strcmp(p.pad.source, "SDL3") == 0 && !p.pad.gp_name.empty()) who += " '" + p.pad.gp_name + "'";
+        if (std::strcmp(p.pad.source, "PlayStation (HID)") == 0) who += " '" + pspad::name() + "'";
+        if (who != p.pad.last_logged) {
+            p.pad.last_logged = who;
+            pspad::set_ps_names(p.pad.playstation());
+            LOGI("pad: reading %s%s", who.c_str(), p.pad.playstation() ? " (PlayStation button names)" : "");
+        }
+    }
     SvPad pad = raw_pad;
     uint32_t r = p.reqs.exchange(0);
     const ULONGLONG now = GetTickCount64();
@@ -5923,6 +5963,7 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host) {
         bake_clean::shutdown();   // 0.8.5: join the cleanup worker (file IO only)
         trick_hud::bind(nullptr, nullptr);  // before sv_destroy; the overlay thread (its painter) is joined
         trick_hud::shutdown();
+        pspad::stop();            // join the HID reader
         skel::watch_shutdown();  // never leave debug registers set
         garments::shutdown();    // 2026-12-09 garments: restore the cloth job entry bytes
     bonewatch::shutdown();   // 2026-12-09 bone watch: worker joined (registers cleared), handler removed
