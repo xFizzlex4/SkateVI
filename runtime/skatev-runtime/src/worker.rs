@@ -2111,14 +2111,14 @@ fn run(
                     for (t, tag, _, _) in &crate::diag::dynamic_triangles(&latest_dynamic) {
                         let [a, b, c] = t.map(Vec3::from_array);
                         let dist = (crate::diag::closest(q, a, b, c) - q).length();
-                        if dist > 1.0 { continue; }
+                        if dist > crate::diag::MOVING_GEOMETRY_NEAR { continue; }
                         match near.iter_mut().find(|e| e.0 == *tag) {
                             Some(e) => { e.1 += 1; e.2 = e.2.min(dist); }
                             None => near.push((*tag, 1, dist)),
                         }
                     }
                     let list: Vec<String> = near.iter().map(|(t, k, d)| format!("{t:08x}: {k} triangles, nearest {d:.2} m")).collect();
-                    log(&format!("stop props/cars within 1 m: {}", if list.is_empty() { "none".to_string() } else { list.join("; ") }));
+                    log(&format!("stop props/cars within {} m: {}", crate::diag::MOVING_GEOMETRY_NEAR, if list.is_empty() { "none".to_string() } else { list.join("; ") }));
                     if let Some(f) = d.dump_obj(snap.root, 5.0, crate::diag::DumpEvent::Stop, snap.tick as u64, &latest_dynamic) {
                         log(&format!("stop: collision within 5 m written to diag\\{f}"));
                     }

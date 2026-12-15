@@ -1,4 +1,4 @@
-// Modified by xdyujx for GTA VI (vise-skate), 2026-12-14 (task 8): dumps take the moving geometry (mesh with edge data, volumes as their probe triangles); stops and bails beside a prop or car have their own dumps.
+// Modified by xdyujx for GTA VI (vise-skate), 2026-12-14 (task 8): dumps take the moving geometry (mesh with edge data, volumes as their probe triangles); stops and bails beside a prop or car have their own dumps (searched only for them).
 //! Grind / bail diagnostics: what the installed collision holds where a grind starts or ends, or where the
 //! skater bails. Written to the log on those events only (a few per minute), from a snapshot of each installed area.
 use bevy_math::Vec3;
@@ -157,7 +157,7 @@ impl Snapshot {
     pub fn dump_obj(&self, p: Vec3, r: f32, event: DumpEvent, tick: u64, dynamic: &crate::dynamic::Geometry) -> Option<String> {
         use std::io::Write;
         let dir = DIR.get()?.join("diag");
-        if !BUDGETS.take(event, moving_geometry_within(dynamic, p, MOVING_GEOMETRY_NEAR)) {
+        if !BUDGETS.take(event, || moving_geometry_within(dynamic, p, MOVING_GEOMETRY_NEAR)) {
             return None;
         }
         std::fs::create_dir_all(&dir).ok()?;
@@ -248,21 +248,34 @@ impl DumpBudgets {
         DumpBudgets { shared: std::sync::atomic::AtomicUsize::new(0), beside_moving: std::sync::atomic::AtomicUsize::new(0) }
     }
 
-    /// Takes one dump for `event` from its budget; false when that budget is used up.
-    fn take(&self, event: DumpEvent, moving_geometry_near: bool) -> bool {
-        let budget = if event != DumpEvent::Grind && moving_geometry_near { &self.beside_moving } else { &self.shared };
-        budget.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < Self::EACH
+    /// Takes one dump for `event` from its budget; false when that budget is used up. `moving_geometry_near` is asked
+    /// only for a stop or bail while dumps beside moving geometry are left.
+    fn take(&self, event: DumpEvent, moving_geometry_near: impl FnOnce() -> bool) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let beside = event != DumpEvent::Grind && self.beside_moving.load(Relaxed) < Self::EACH && moving_geometry_near();
+        let budget = if beside { &self.beside_moving } else { &self.shared };
+        budget.fetch_add(1, Relaxed) < Self::EACH
     }
 }
 
 static BUDGETS: DumpBudgets = DumpBudgets::new();
 
-/// Whether any of the host's moving geometry (`dynamic_triangles`) lies within `r` of `p` (GTA space).
+/// Whether any of the host's moving geometry (its mesh triangles and its volumes' probe triangles, as
+/// `dynamic_triangles`) lies within `r` of `p` (GTA space).
 pub fn moving_geometry_within(g: &crate::dynamic::Geometry, p: Vec3, r: f32) -> bool {
     let q = crate::coords::to_skate(p);
-    dynamic_triangles(g).iter().any(|(t, ..)| {
+    let near = |t: [[f32; 3]; 3]| {
         let [a, b, c] = t.map(Vec3::from_array);
         (closest(q, a, b, c) - q).length() <= r
+    };
+    if g.triangles.iter().any(|t| near(t.v)) {
+        return true;
+    }
+    let mut probe = Vec::new();
+    g.volumes.iter().any(|v| {
+        probe.clear();
+        skate_core::physics::board_world::probe_triangles(v.primitive, &mut probe);
+        probe.iter().any(|t| near(t.map(|p| [p.x, p.y, p.z])))
     })
 }
 static DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
@@ -322,20 +335,36 @@ mod tests {
     fn a_stop_beside_a_car_gets_a_dump_after_grinds_used_theirs() {
         // Arrange: every dump the grinds and the other events share is taken
         let budgets = DumpBudgets::new();
-        while budgets.take(DumpEvent::Grind, false) {}
+        while budgets.take(DumpEvent::Grind, || false) {}
         let (rider, car) = (Vec3::new(0.0, 0.0, 0.5), car_side_at(1.2));
 
         // Act
         let car_is_near = moving_geometry_within(&car, rider, MOVING_GEOMETRY_NEAR);
-        let stop_beside_car = budgets.take(DumpEvent::Stop, car_is_near);
-        let bail_in_the_open = budgets.take(DumpEvent::Bail, moving_geometry_within(&car_side_at(4.0), rider, MOVING_GEOMETRY_NEAR));
-        let grind_beside_car = budgets.take(DumpEvent::Grind, car_is_near);
+        let stop_beside_car = budgets.take(DumpEvent::Stop, || car_is_near);
+        let bail_in_the_open = budgets.take(DumpEvent::Bail, || moving_geometry_within(&car_side_at(4.0), rider, MOVING_GEOMETRY_NEAR));
+        let grind_beside_car = budgets.take(DumpEvent::Grind, || car_is_near);
 
         // Assert
         assert!(car_is_near);
         assert!(stop_beside_car, "a stop beside a car has its own dumps");
         assert!(!bail_in_the_open, "a bail with nothing moving near shares the grinds' dumps");
         assert!(!grind_beside_car, "a grind shares them wherever it is");
+    }
+
+    #[test]
+    fn the_moving_geometry_is_searched_only_for_a_stop_or_bail_with_dumps_left() {
+        // Arrange: the dumps beside moving geometry are all taken
+        let budgets = DumpBudgets::new();
+        for _ in 0..DumpBudgets::EACH {
+            budgets.take(DumpEvent::Stop, || true);
+        }
+
+        // Act: a search would panic
+        let grind = budgets.take(DumpEvent::Grind, || panic!("searched for a grind"));
+        let stop = budgets.take(DumpEvent::Stop, || panic!("searched with no dumps beside moving geometry left"));
+
+        // Assert
+        assert!(grind && stop, "both take from the shared dumps");
     }
 }
 
