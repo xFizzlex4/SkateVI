@@ -21,7 +21,6 @@
 #include <skatev_runtime.h>
 
 #include <atomic>
-#include <cstdint>
 #include <string>
 
 namespace camera {
@@ -52,10 +51,6 @@ void init(const vise_host_api_v1* host, const std::wstring& ini_path);
 
 // Tick, every frame while skating is ACTIVE (riding, bailing, or off-board with the board in hand).
 void update(const SvOutput& out);
-// 2026-12-13 diagnostic: the exposure system's phone bit (1 = GTA's phone is up), -1 when unreadable.
-int phone_up();
-// GetTickCount64 when the last ride's camera was destroyed (GTA's camera fully handed back), 0 = never.
-uint64_t old_camera_destroyed_ms();
 
 // Tick: stop rendering (eases back to GTA's camera) and undo the vignette fix; the script camera is deactivated and
 // destroyed by idle_tick once the ease is done (2026-12-09 lifecycle).

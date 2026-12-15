@@ -125,7 +125,6 @@ struct State {
     bool has_dead = false;
     int32_t dead_cam = 0;
     ULONGLONG dead_at = 0;
-    ULONGLONG old_camera_destroyed_ms = 0;  // GetTickCount64
     bool prewarmed = false;
 };
 std::atomic<int> g_vcycle{0};  // menu presses not yet taken by the tick
@@ -814,7 +813,6 @@ void destroy_dead(const char* why) {
     nat(nh::DESTROY_CAM, d, "DESTROY_CAM");
     const bool still = cam_bool(nh::DOES_CAM_EXIST, "DOES_CAM_EXIST");
     s.cam = keep;
-    s.old_camera_destroyed_ms = GetTickCount64();
     CLOGI("old camera %d (%s): SET_CAM_ACTIVE(0), DESTROY_CAM; exists after %d", s.dead_cam, why, still ? 1 : 0);
 }
 
@@ -873,15 +871,6 @@ void init(const vise_host_api_v1* host, const std::wstring& ini) {
 }
 
 static void sync_gameplay(const Pose& p, const char* why);  // 2026-12-09 gameplay-cam sync (defined before off)
-
-uint64_t old_camera_destroyed_ms() { return S().old_camera_destroyed_ms; }
-
-int phone_up() {
-    VEngine& v = VE();
-    uint32_t flags = 0;
-    if (!v.ok || !rd(v.base + kRvaExpFlags, flags)) return -1;
-    return static_cast<int>((flags >> 3) & 1u);
-}
 
 void update(const SvOutput& o) {
     State& s = S();

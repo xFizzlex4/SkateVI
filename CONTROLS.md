@@ -320,7 +320,7 @@ everything else is in the [skate menu](#the-skate-menu):
 | Problem | Fix |
 |---|---|
 | Stuck frozen, or walking through things, after you stop skating | Start skating and stop again (**LB** + **D-pad left** twice) |
-| The phone won't open | After you stop skating, the game's controls stay off until you let go of **LB** and the D-pad. Let go of both, then press **D-pad up** |
+| The phone won't open | It is blocked while **LB** is held, while the key list is up, and for 2 seconds after you stop skating. Let go of LB and of **D-pad up**, wait, try again |
 | Can't find the Boards / Teleport lists | They are in the skate menu: **LB** + **D-pad right** |
 | The LB key list or the skate menu doesn't show | Switch the game to borderless or windowed (exclusive fullscreen hides them) |
 | LB + D-pad left does nothing | Get out of the car, finish the cutscene, or wait until you can move freely |

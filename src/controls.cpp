@@ -26,15 +26,6 @@ namespace {
 
 constexpr uint64_t DISABLE_CONTROL_ACTION = 0xF863094301664992ull;  // i32 pad, u32 action hash, b [vrf, scr]
 constexpr int32_t kPad0 = 0;
-// 2026-12-13: VISE Menu (trainer.cpp, VISE a6a2f58) blocks its controls, INPUT_PHONE among them, on control groups 0
-// and 2; the phone set here follows it (it was group 0 only and GTA's phone still opened after a stop).
-constexpr int32_t kPhoneGroups[] = {0, 2};
-// The actions GTA fires for the phone (vise.log runs 11-18; uncracked, so by hash): d-pad up on foot fires #58 and
-// #641, LB fires #842 and #855. #641 / #842 / #855 lie outside the on-foot block, so the full set misses them.
-constexpr uint32_t kPhoneActions[] = {0x360F061Bu, 0xF3B879F1u, 0x69E6224Au, 0x088CF0EBu};
-static_assert(kActionTable[58].hash == kPhoneActions[0] && kActionTable[641].hash == kPhoneActions[1] &&
-                  kActionTable[842].hash == kPhoneActions[2] && kActionTable[855].hash == kPhoneActions[3],
-              "phone actions are ids 58, 641, 842, 855 of the 1.0.2.1 table");
 
 // Kept enabled by default: the pause menu and every frontend / menu / cursor action (so pausing and the game's menus
 // work while skating), and vehicle actions (skating stops in a vehicle, so they can't fire; saves ~130 calls a tick).
@@ -57,6 +48,7 @@ struct State {
     std::vector<bool> menu_family;       // parallel to set: INPUT_GAME_MENU_* / INPUT_FRONTEND_* (0.5.0)
     std::vector<bool> look_family;       // parallel to set: INPUT_LOOK_* (2026-12-10 gun aim: GTA's camera turns)
     bool look_passthrough = false;
+    std::vector<uint32_t> phone_set;     // 2026-12-09: INPUT_CELLPHONE_* (not CANCEL) + INPUT_PHONE, for the grace after stop
     std::vector<uint32_t> wheel_set;     // 2026-12-09 cardstyle2: the wheels (weapon / item / character / emote / radial)
     bool wheel_logged = false;
     bool menu_passthrough = false;
@@ -203,6 +195,12 @@ void init(const vise_host_api_v1* host, const std::wstring& ini) {
     std::string keep_s = ini_str(ini, L"controls_keep", L"");
     if (keep_s.empty()) keep_s = kDefaultKeep;
     const std::vector<std::string> keep = split(keep_s);
+    {  // 2026-12-09 phone actions (the grace after a stop: d-pad up may still be held)
+        for (const ActionId& a : kActionTable)
+            if (a.name && std::strncmp(a.name, "INPUT_CELLPHONE_", 16) == 0 && std::strcmp(a.name, "INPUT_CELLPHONE_CANCEL") != 0)
+                s.phone_set.push_back(a.hash);
+        s.phone_set.push_back(joaat("INPUT_PHONE"));
+    }
     {  // 2026-12-09 cardstyle2: every action whose name has WHEEL, QUICK_SELECT or RADIAL_MENU, + next / prev weapon
         std::string names;
         for (const ActionId& a : kActionTable) {
@@ -261,18 +259,19 @@ void init(const vise_host_api_v1* host, const std::wstring& ini) {
     log_set();
 }
 
-namespace {
-void disable_phone(vise::Host& h) {
-    for (const int32_t g : kPhoneGroups)
-        for (const uint32_t a : kPhoneActions) {
-            vise::NativeCall c;
-            c.push_i32(g);
-            c.push_u32(a);
-            c.push_bool(true);
-            h.invoke_native(DISABLE_CONTROL_ACTION, c);
-        }
+// 2026-12-09: only the phone actions (tick; after skating stops, while d-pad up may still be held).
+void suppress_phone() {
+    State& s = S();
+    if (!s.enabled || !s.host) return;
+    vise::Host h(s.host);
+    for (uint32_t a : s.phone_set) {
+        vise::NativeCall c;
+        c.push_i32(kPad0);
+        c.push_u32(a);
+        c.push_bool(true);
+        h.invoke_native(DISABLE_CONTROL_ACTION, c);
+    }
 }
-}  // namespace
 
 // 2026-12-09 cardstyle2: only the wheel actions (tick; while the board is out). Not tied to suppress_controls.
 void suppress_wheel() {
@@ -312,7 +311,6 @@ void suppress() {
         const vise_status_t st = h.invoke_native(DISABLE_CONTROL_ACTION, c);
         if (st != VISE_OK) ++failed, last = st;
     }
-    if (!s.menu_passthrough) disable_phone(h);
     QueryPerformanceCounter(&t1);
     s.qpc_sum += static_cast<uint64_t>(t1.QuadPart - t0.QuadPart);
     s.calls += s.set.size();

@@ -111,7 +111,6 @@
 #include "test_bridge.hpp"    // 2026-12-10 test bridge: local pipe for test tools (ini test_bridge=1, default off)
 #include "test_bridge_core.hpp"
 #include "stats.hpp"          // 2026-12-11 live stats: one record a second for tools/debug-view
-#include "phone_latch_core.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -2381,18 +2380,18 @@ void recover_runtime(const char* why) {
     LOGI("runtime recovery %u: new handle %p (loading; a start runs once it is READY)", r.recoveries, r.rt);
 }
 
-phone_latch::Latch g_phone_latch;
-bool g_goto_teleported = false;  // 2026-12-09: set when the marker return lands (ends the synthetic go-to hold)
+ULONGLONG g_phone_grace_until = 0;
+bool g_goto_teleported = false;  // 2026-12-09: set when the marker return lands (ends the synthetic go-to hold)  // 2026-12-09: phone actions stay disabled a moment after a stop
 
 // put_away (2026-12-09 lifecycle): the user's stop (LB + d-pad right / menu). In a lifecycle session the board is
 // put away (hidden, kept) instead of dropped on the ground; every other stop (bail, fall guard, error) leaves it to
 // board_on_stop as before.
 void stop_skating(const char* why, bool put_away = false) {
+    g_phone_grace_until = GetTickCount64() + 2000;
     if (g->skate == SkateState::off) {
         LOGI("stop (%s): not skating", why);
         return;
     }
-    phone_latch::arm(g_phone_latch, GetTickCount64());
     const bool stow = put_away && g->life_session;  // 2026-12-09 lifecycle
     if (stow)
         LOGI("stop (%s): put away (lifecycle %s, board %s, Skate state %s, output state '%s')", why,
@@ -5219,102 +5218,6 @@ std::string test_command(const mini_json::Value& c) {
 // tick
 // ---------------------------------------------------------------------------------------------------------------
 
-// The phone latch (phone_latch_core.hpp): from a stop until LB and the d-pad are up, GTA's controls stay shut on foot,
-// so GTA never sees the stop chord's LB and brings up no phone. A phone of ours that comes up anyway gets a few shut
-// ticks, then CLEAR_PED_SECONDARY_TASK. Called after every stop path of the tick (chord, skate_tick, bail), so the
-// stop's own frame is shut too.
-//
-// "stop timeline" lines put every candidate trigger of the stuck phone on one clock (GetTickCount64, ms since the
-// stop): LB / d-pad releases, GTA's camera handed back, the latch letting go, the phone opening.
-constexpr uint64_t kStopTimelineMs = 15000;  // past the 10 s cap and the window after it
-void phone_tick(uint16_t raw_buttons, ULONGLONG now, bool game_already_shut) {
-    using namespace phone_latch;
-    const Plugin& p = *g;
-    const bool on_foot = p.skate == SkateState::off;
-    const bool held_before = g_phone_latch.holds();
-    const bool latch_holds = step(g_phone_latch, now, raw_buttons);
-    const uint64_t since_stop = elapsed_ms(g_phone_latch.armed_ms, now);
-    const bool timeline_open = on_foot && g_phone_latch.phase != Phase::idle && since_stop < kStopTimelineMs;
-    if (timeline_open) {
-        constexpr struct {
-            uint16_t bit;
-            const char* name;
-        } kReleaseNames[] = {{kLb, "LB"}, {kDpadUp, "d-pad up"}, {kDpadDown, "d-pad down"}, {kDpadLeft, "d-pad left"},
-                             {kDpadRight, "d-pad right"}};
-        for (const auto& b : kReleaseNames)
-            if (g_phone_latch.released_now & b.bit) LOGI("stop timeline: +%llu ms %s released", since_stop, b.name);
-    }
-    static uint64_t camera_handback_seen = 0;
-    const uint64_t camera_handback = camera::old_camera_destroyed_ms();
-    if (camera_handback != camera_handback_seen) {
-        camera_handback_seen = camera_handback;
-        if (timeline_open)
-            LOGI("stop timeline: +%llu ms GTA's camera handed back (old script camera destroyed)",
-                 elapsed_ms(g_phone_latch.armed_ms, camera_handback));
-    }
-    if (held_before && !latch_holds) LOGI("stop timeline: +%llu ms latch %s", since_stop, phase_name(g_phone_latch.phase));
-    const bool ours = on_foot && phone_is_ours(g_phone_latch, now);
-
-    static int prev_phone = -2;
-    static ULONGLONG last_up_ms = 0;
-    static Closer closer;
-    if (raw_buttons & kDpadUp) last_up_ms = now;
-    const int ph = camera::phone_up();
-    const bool phone_changed = ph != prev_phone && ph >= 0 && prev_phone != -2;
-    prev_phone = ph;
-    const vise::NativeHandle ped = ours || closer.engaged || phone_changed ? player_ped() : vise::NativeHandle{};
-    bool phone_task = false;
-    if (ped.valid()) {
-        vise::NativeCall c;
-        c.push_handle(ped);
-        c.push_bool(false);
-        phone_task = nat(vise::natives::PED::IS_PED_RUNNING_MOBILE_PHONE_TASK, c, "IS_PED_RUNNING_MOBILE_PHONE_TASK") &&
-                     c.return_bool(0);
-    }
-    const char* task_text = !ped.valid() ? "not asked" : phone_task ? "running" : "none";
-    if (phone_changed && timeline_open)
-        LOGI("stop timeline: +%llu ms phone %s (%s)", since_stop, ph ? "OPENED" : "closed", ours ? "ours" : "not ours");
-    if (phone_changed) {
-        const bool user_up = last_up_ms && now - last_up_ms < 400;
-        const bool stopped = on_foot && g_phone_latch.phase != Phase::idle;
-        LOGI("phone: GTA's phone %s | skating %s | %s | d-pad up %s | phone task %s | latch %s", ph ? "OPENED" : "closed",
-             on_foot ? "off" : p.skate == SkateState::active ? "ACTIVE" : "activating",
-             stopped ? ("since the stop: " + std::to_string(elapsed_ms(g_phone_latch.armed_ms, now)) + " ms").c_str() : "no recent stop",
-             user_up ? "pressed by the user" : "not pressed", task_text, phase_name(g_phone_latch.phase));
-    }
-
-    const int closer_ticks_before = closer.ticks;
-    const bool closer_engaged_before = closer.engaged;
-    // the exposure flag is what saw the stuck phone in runs 11-18; the task native's bool argument is undocumented, so
-    // it only stands in when the flag is unreadable
-    const bool phone_up = ph == 1 || (ph < 0 && phone_task);
-    const CloseAct act = step(closer, on_foot && phone_up, ours);
-    if (closer_engaged_before && !closer.engaged) {
-        if (on_foot)
-            LOGI("phone: closed after %d tick(s) of the fallback%s", closer_ticks_before,
-                 closer_ticks_before > kShutTicksBeforeClear ? " (secondary task cleared)" : "");
-        else
-            LOGI("phone: fallback ended after %d tick(s): skating started", closer_ticks_before);
-    }
-    if (act == CloseAct::keep_shut && closer.ticks == 1)
-        LOGI("phone: up after the stop (exposure flag %d, phone task %s, latch %s): GTA's controls shut %d ticks, then "
-             "CLEAR_PED_SECONDARY_TASK", ph, task_text, phase_name(g_phone_latch.phase), kShutTicksBeforeClear);
-    if (act == CloseAct::clear_task) {
-        vise::NativeCall c;
-        c.push_handle(ped);
-        const bool called = nat(vise::natives::TASK::CLEAR_PED_SECONDARY_TASK, c, "CLEAR_PED_SECONDARY_TASK");
-        LOGI("phone: still up after %d shut ticks: CLEAR_PED_SECONDARY_TASK on the player %s", kShutTicksBeforeClear,
-             called ? "called" : "failed");
-    }
-    if (act == CloseAct::give_up)
-        LOGW("phone: still up %d ticks after CLEAR_PED_SECONDARY_TASK; left to the user", kWaitTicksAfterClear);
-
-    const bool shut = on_foot && (latch_holds || act == CloseAct::keep_shut || act == CloseAct::clear_task);
-    if (!shut) return;
-    if (!game_already_shut) controls::suppress();
-    controls::suppress_wheel();
-}
-
 void tick_body() {
     Plugin& p = *g;
     ++p.ticks;
@@ -5398,6 +5301,18 @@ void tick_body() {
             else skate_ui::menu_request_toggle(), lb_left_edge = true;
         }
     }
+    {  // 2026-12-09: after a stop, keep the phone shut for 2 s and while d-pad up is still held (max 10 s): the
+       // go-to-marker hold (LB + up) otherwise reaches the phone / scan app the moment suppression ends
+        static ULONGLONG hard_end = 0;
+        if (g_phone_grace_until && p.skate == SkateState::off) {
+            if (!hard_end) hard_end = g_phone_grace_until + 8000;
+            if ((pad.buttons & kXDpadUp) && now < hard_end && g_phone_grace_until < now + 100) g_phone_grace_until = now + 100;
+            if (now < g_phone_grace_until) controls::suppress_phone();
+            else g_phone_grace_until = 0, hard_end = 0;
+        } else if (p.skate != SkateState::off) {
+            hard_end = 0;
+        }
+    }
     {  // 0.5.0 skate list menu (LB + d-pad right; 2026-12-11: LB + Back removed): opening needs a free (or skating) player on foot
         bool can_open = false;
         if (lb_left_edge || skate_ui::menu_open())
@@ -5479,6 +5394,13 @@ void tick_body() {
         // / item / character wheels stay shut on LB (skate_tick's full set covers skating when suppress_controls=1;
         // this small set also covers the handoff and suppress_controls=0)
         if (pin.board_out) controls::suppress_wheel();
+    }
+    {  // 2026-12-11 (user): LB + d-pad up (card up / go-to-marker) opened GTA's phone, stuck open. Keep the phone shut
+       // while the card is up or LB is held, and after that until d-pad up is released.
+        static bool up_latch = false;
+        const bool lb_card = pm.active || (pad.buttons & kXLShoulder);
+        up_latch = (pad.buttons & kXDpadUp) && (up_latch || lb_card);
+        if (lb_card || up_latch) controls::suppress_phone();
     }
     // While the menu is open (and until the buttons are up after it closed) Skate gets a neutral pad.
     SvPad run_pad = pad;
@@ -5587,7 +5509,6 @@ void tick_body() {
     bail::tick();               // 2026-12-09 bail handoff: ragdoll -> settle -> remount
     life_tick();                // 2026-12-09 lifecycle: state readback, logged on change
     camera::idle_tick(p.skate != SkateState::off);  // 2026-12-09 lifecycle: deferred DESTROY_CAM, vignette prewarm
-    phone_tick(raw_pad.buttons, now, game_shut_by_card);
     if (p.skate == SkateState::off && !bail::active()) board::prewarm();  // 2026-12-09 lifecycle: image + model
     {  // stage B body pose (pose.cpp): natives here, the rest in pose.cpp / the hook
         if (r & kRPoseHookTest) pose::request_test();
