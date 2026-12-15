@@ -1,6 +1,6 @@
 // Modified by xdyujx for GTA VI (vise-skate), 2026-12-09: sv_set_host_world (host-world triangles, ABI stays 8), sv_add_velocity (velocity boost), sv_get_collision_shapes (debug view) and sv_set_world_collision (diagnostics). Apache-2.0, LICENSE / NOTICE.
 // Modified by xdyujx for GTA VI (vise-skate), 2026-12-11: SvNotePropEntityFn (optional export sv_note_prop_entity, live prop shapes); SvNotePropInstanceFn (sv_note_prop_instance, damaged fragments); SvStats / SvGetStatsFn (sv_get_stats, live stats); SvPropShapeVerdictFn (sv_prop_shape_verdict, bridge-static); SvInstalledHostGenerationFn (sv_installed_host_generation) and host material bit 30 (bridge-static handover).
-// Modified by xdyujx for GTA VI (vise-skate), 2026-12-14: SvGetStaticCopyFn (optional export sv_get_static_copy, bridge-static from the runtime's installed prop model).
+// Modified by xdyujx for GTA VI (vise-skate), 2026-12-14: SvGetStaticCopyFn (optional export sv_get_static_copy, bridge-static from the runtime's installed prop model); SV_BODY_DRIVEN.
 // Modified by xdyujx for GTA VI (vise-skate), 2026-12-14: ABI 10: SvCreateInfo.prop_cache_dir_utf8 (prop model caches); SvPropShapeVerdictFn removed; dynamic bodies' shapes come from the prop caches, not a template folder.
 // Modified by xdyujx for GTA VI (vise-skate), 2026-12-14: SvPropTrianglesFn (optional export sv_prop_triangles: the prop caches' triangle count of a model, for the plugin's budgets).
 // Modified by xdyujx for GTA VI (vise-skate), 2026-12-14: ABI 11: SvCreateInfo.game_dir_utf8 (the game folder the prop bake reads).
@@ -761,6 +761,7 @@ struct SvDynamicBody {
 constexpr std::uint32_t SV_BODY_HELD = 1;      // GTA holds it in place: immovable in the solve
 constexpr std::uint32_t SV_BODY_NO_REPLY = 2;  // mission entity or mover: not carried in the solve; its impulses come
                                                // flagged (SvDynamicImpulse::body_flags), never to be applied
+constexpr std::uint32_t SV_BODY_DRIVEN = 4;    // a vehicle with someone in the driver seat: its motion is its driver's
 static_assert(sizeof(SvDynamicBody) == 152);
 static_assert(offsetof(SvDynamicBody, mass_kg) == 144);
 static_assert(offsetof(SvDynamicBody, body_flags) == 148);

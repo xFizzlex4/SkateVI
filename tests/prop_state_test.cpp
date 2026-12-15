@@ -34,6 +34,8 @@ int main() {
     CHECK(body_flags(Facts{false, false, false, false, -1.0f}) == SV_BODY_HELD);                 // not read
     CHECK(body_flags(Facts{false, false, false, false, NAN}) == SV_BODY_HELD);
     CHECK(body_flags(Facts{false, false, false, false, 12.0f}) == 0);                            // free prop
+    CHECK(body_flags(Facts{false, false, false, false, 1530.0f, true}) == SV_BODY_DRIVEN);       // someone at the wheel
+    CHECK(body_flags(Facts{false, false, true, false, 1530.0f, true}) == (SV_BODY_NO_REPLY | SV_BODY_DRIVEN));
     // the mass is read again when the shape key changes (a piece broke off: a different mass), never estimated
     using propstate::MassKey;
     const MassKey read{7u, 0u, 1u, 2u};

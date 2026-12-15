@@ -755,7 +755,7 @@ mod tests {
     fn body(model: u32) -> crate::dynamic::HostBody {
         use bevy_math::{Quat, Vec3};
         let fallback = crate::dynamic::HostBox { tag: 19, center: Vec3::ZERO, rotation: Quat::IDENTITY, half_extents: Vec3::ONE };
-        crate::dynamic::HostBody { model, position: Vec3::ZERO, axes: [Vec3::X, Vec3::Y, Vec3::Z], fallback, allow_box: true, velocity: None, grab_point: None, mass_kg: 0.0, held: false, no_reply: false }
+        crate::dynamic::HostBody { model, position: Vec3::ZERO, axes: [Vec3::X, Vec3::Y, Vec3::Z], fallback, allow_box: true, velocity: None, grab_point: None, mass_kg: 0.0, held: false, no_reply: false, driven: false }
     }
 
     /// A running child's priority class (it may have ended: then 0).

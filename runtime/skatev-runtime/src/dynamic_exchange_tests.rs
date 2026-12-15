@@ -63,6 +63,9 @@ enum Host {
     /// all it was given): each push's velocity change goes into a spring of `SPRUNG_HZ`, and GTA reports the box's
     /// velocity on it.
     Sprung,
+    /// Someone drives the box away ahead of the rider at `PULLING_AWAY` (GTA takes his pushes up at once, as
+    /// `Following`); `REVERSES_AFTER` ticks after his first push the driver reverses it into him at `REVERSING`.
+    Reversing,
 }
 
 /// `Host::DrivenInto`: where the box starts (GTA y, m; it comes toward the rider along -y) and its speed (m/s).
@@ -73,6 +76,11 @@ const DRIVEN_SPEED: f32 = 4.0;
 const DRIVE_FROM_X: f32 = -0.6;
 const DRIVE_SPEED: f32 = 1.0;
 const DRIVE_ACCEL: f32 = 2.0;
+/// `Host::Reversing`: the box's speed away from the rider until its driver reverses (m/s), the ticks after his first
+/// push that the driver reverses it, and its speed back into him (m/s).
+const PULLING_AWAY: f32 = 2.0;
+const REVERSES_AFTER: usize = 20;
+const REVERSING: f32 = 1.0;
 /// `Host::Sprung`: the spring's natural frequency (Hz; a car's body on its suspension).
 const SPRUNG_HZ: f32 = 1.5;
 
@@ -94,7 +102,7 @@ fn sized_box_body(centre: Vec3, half_extents: Vec3, velocity: Vec3, held: bool, 
         grab_point: None,
         mass_kg,
         held,
-        no_reply: false,
+        no_reply: false, driven: false,
     }
 }
 
@@ -151,12 +159,14 @@ struct Setup {
     half_height: f32,
     /// The tick the rider is sent toward the box at `speed` a second time (none: once, at the start).
     again: Option<usize>,
+    /// Someone drives the box (`SV_BODY_DRIVEN`).
+    driven: bool,
 }
 
 /// The carry rides: the free 10 kg box at 6 m/s. Free (no ground support): their reference host (`Host::Following`)
 /// applies the pushes without friction, so a box the solve holds back with its floor's friction would part from it
 /// (with support the lever arms differed by 6 mm, the 6-tick sums by 10.1%). Support has its own tests below.
-const FREE_BOX: Setup = Setup { box_kg: BOX_KG, speed: SPEED, supported: false, lead: 0.0, raise: 0.0, no_reply: false, half_height: BOX_HALF, again: None };
+const FREE_BOX: Setup = Setup { box_kg: BOX_KG, speed: SPEED, supported: false, lead: 0.0, raise: 0.0, no_reply: false, half_height: BOX_HALF, again: None, driven: false };
 
 /// One ride: its ticks, the support contacts' friction coefficient, the solve's period (s), its gravity (m/s^2) and
 /// the board and skater assembly's mass (kg).
@@ -194,6 +204,7 @@ fn ride_with(root: &std::path::Path, ticks: usize, host: Host, setup: Setup) -> 
     let (mut centre, mut velocity) = match host {
         Host::DrivenInto => (Vec3::new(0.0, DRIVEN_FROM_Y + setup.lead, setup.half_height), Vec3::new(0.0, -DRIVEN_SPEED, 0.0)),
         Host::Driving => (Vec3::new(DRIVE_FROM_X, BOX_Y, setup.half_height), Vec3::new(DRIVE_SPEED, 0.0, 0.0)),
+        Host::Reversing => (Vec3::new(0.0, BOX_Y, setup.half_height), Vec3::new(0.0, PULLING_AWAY, 0.0)),
         _ => (Vec3::new(0.0, BOX_Y, setup.half_height), Vec3::ZERO),
     };
     centre.z += setup.raise;
@@ -201,6 +212,7 @@ fn ride_with(root: &std::path::Path, ticks: usize, host: Host, setup: Setup) -> 
     let mut pushed = false;
     // `Host::Sprung`: the box's displacement on its spring (m); its velocity is `velocity`
     let mut sprung = Vec3::ZERO;
+    let mut first_push: Option<usize> = None;
     let mut out = Vec::new();
     let root_at = |s: &Session| crate::coords::from_skate(s.pose().root.w_axis.truncate());
     let mut root = root_at(&s);
@@ -213,6 +225,7 @@ fn ride_with(root: &std::path::Path, ticks: usize, host: Host, setup: Setup) -> 
         let held = matches!(host, Host::Held) || matches!(host, Host::HeldAfterPush) && pushed;
         let mut the_box = sized_box_body(centre, Vec3::new(BOX_HALF, BOX_HALF, setup.half_height), velocity, held, setup.box_kg);
         the_box.no_reply = setup.no_reply;
+        the_box.driven = setup.driven;
         let bodies = if matches!(host, Host::Absent) { Vec::new() } else { vec![the_box] };
         let (dynamic, _) = templates.geometry(&bodies);
         dynamic.install(&mut s);
@@ -228,9 +241,12 @@ fn ride_with(root: &std::path::Path, ticks: usize, host: Host, setup: Setup) -> 
         let impact_reports = s.host_impact_reports();
         let carry = s.host_carry(tag);
         pushed |= impulse != Vec3::ZERO;
+        first_push = first_push.or((impulse != Vec3::ZERO).then_some(t));
         match host {
             Host::Following => velocity += Vec3::new(impulse.x, impulse.y, 0.0) / setup.box_kg,
             Host::Driving => velocity.x += DRIVE_ACCEL * dt,
+            Host::Reversing if first_push.is_some_and(|p| t >= p + REVERSES_AFTER) => velocity = Vec3::new(0.0, -REVERSING, 0.0),
+            Host::Reversing => velocity += Vec3::new(impulse.x, impulse.y, 0.0) / setup.box_kg,
             Host::Sprung => {
                 // exact over the tick: the spring keeps the energy, (x, v / w) turns by w dt
                 velocity += Vec3::new(impulse.x, impulse.y, 0.0) / setup.box_kg;
@@ -594,7 +610,7 @@ fn landing_on_supported_light_box_holds_rider() {
 #[ignore = "needs SKATEV_DATA_ROOT"]
 fn support_only_where_the_rider_reaches_the_box() {
     let root = crate::skate_data_root();
-    let setup = Setup { box_kg: LIGHT_KG, speed: PUSH_SPEED, supported: true, lead: 0.0, raise: 0.0, no_reply: false, half_height: BOX_HALF, again: None };
+    let setup = Setup { box_kg: LIGHT_KG, speed: PUSH_SPEED, supported: true, lead: 0.0, raise: 0.0, no_reply: false, half_height: BOX_HALF, again: None, driven: false };
     let run = with_riding_mask(|| ride_with(&root, 80, Host::Lagging, setup));
     print("supported box", &run.ticks);
     let idle: Vec<usize> = run
@@ -665,7 +681,7 @@ fn gravity_misses(run: &Run) -> (usize, Vec<(usize, f32)>) {
 #[ignore = "needs SKATEV_DATA_ROOT"]
 fn struck_prop_supported_on_the_strike_tick() {
     let root = crate::skate_data_root();
-    let setup = Setup { box_kg: LIGHT_KG, speed: SPEED, supported: true, lead: STRIKE_LEAD, raise: 0.0, no_reply: false, half_height: BOX_HALF, again: None };
+    let setup = Setup { box_kg: LIGHT_KG, speed: SPEED, supported: true, lead: STRIKE_LEAD, raise: 0.0, no_reply: false, half_height: BOX_HALF, again: None, driven: false };
     // The second ride starts the box at `DRIVEN_FROM_Y`: its first impacts (from a touch) leave the box's carry with an
     // upward velocity (before gravity acted on carried props: +0.76 m/s, the box 0.21 m up by tick 39).
     let (run, touched) = with_riding_mask(|| {
@@ -716,7 +732,7 @@ const RAISE_M: f32 = 0.1;
 #[ignore = "needs SKATEV_DATA_ROOT"]
 fn carried_prop_off_the_static_world_does_not_sink() {
     let root = crate::skate_data_root();
-    let setup = Setup { box_kg: LIGHT_KG, speed: SPEED, supported: true, lead: 0.0, raise: RAISE_M, no_reply: false, half_height: BOX_HALF, again: None };
+    let setup = Setup { box_kg: LIGHT_KG, speed: SPEED, supported: true, lead: 0.0, raise: RAISE_M, no_reply: false, half_height: BOX_HALF, again: None, driven: false };
     let run = with_riding_mask(|| ride_with(&root, 60, Host::Lagging, setup));
     print("the box resting off the static world", &run.ticks);
     let (down, up) = run.ticks.iter().filter_map(|k| k.carry).map(|c| c.velocity[1]).fold((0.0f32, 0.0f32), |(d, u), v| (d.min(v), u.max(v)));
@@ -751,7 +767,7 @@ fn predicted_push(run: &[Tick], t: usize) -> f32 {
 #[ignore = "needs SKATEV_DATA_ROOT"]
 fn pushing_supported_box_meets_friction() {
     let root = crate::skate_data_root();
-    let setup = Setup { box_kg: LIGHT_KG, speed: PUSH_SPEED, supported: true, lead: 0.0, raise: 0.0, no_reply: false, half_height: BOX_HALF, again: None };
+    let setup = Setup { box_kg: LIGHT_KG, speed: PUSH_SPEED, supported: true, lead: 0.0, raise: 0.0, no_reply: false, half_height: BOX_HALF, again: None, driven: false };
     let (supported, free) = with_riding_mask(|| {
         (ride_with(&root, 80, Host::Lagging, setup), ride_with(&root, 80, Host::Lagging, Setup { supported: false, ..setup }))
     });
@@ -1069,9 +1085,32 @@ fn a_parked_car_rocking_back_from_the_riders_pushes_never_strikes_him() {
 
     // Assert
     print("sprung parked car", &run.ticks);
-    let pushed_again = run.ticks[again..].iter().any(|k| k.impulse != Vec3::ZERO);
-    let swinging_back_at_him = run.ticks[again..].iter().any(|k| k.reported.length() > 0.0);
+    // the rider is at -y of the box: the box moves toward him when its reported velocity has a -y part (Skate space
+    // carries it as `reported`; GTA space here)
+    let toward_him = |k: &Tick| crate::coords::from_skate(k.reported).y < 0.0;
+    let met_on_its_swing_back: Vec<usize> =
+        (again..run.ticks.len()).filter(|&t| (run.ticks[t].touch.is_some() || run.ticks[t].impulse != Vec3::ZERO) && toward_him(&run.ticks[t])).collect();
     let strikes: Vec<usize> = run.ticks.iter().enumerate().filter(|(_, k)| k.impacts > 0 || k.impact_reports > 0).map(|(t, _)| t).collect();
-    assert!(pushed_again && swinging_back_at_him, "the second run-up never met the rocking car");
+    assert!(!met_on_its_swing_back.is_empty(), "the second run-up never met the car while it swung toward him");
     assert!(strikes.is_empty(), "his own pushes coming back struck him on ticks {strikes:?}");
+}
+
+/// Someone drives a 1530 kg car away ahead of the rider; he catches it and pushes it on along its own motion (work
+/// against its engine, not energy stored in its springs), then its driver reverses it into him at 1 m/s. A driven car's
+/// motion is its driver's: it strikes him.
+#[test]
+#[ignore = "needs SKATEV_DATA_ROOT"]
+fn a_driven_car_he_pushed_along_strikes_him_when_its_driver_reverses() {
+    // Arrange
+    let root = crate::skate_data_root();
+    let driven = Setup { box_kg: 1530.0, speed: SPEED, supported: true, driven: true, ..FREE_BOX };
+
+    // Act
+    let run = with_riding_mask(|| ride_with(&root, 120, Host::Reversing, driven));
+
+    // Assert
+    print("driven car reversing", &run.ticks);
+    let first_push = run.ticks.iter().position(|k| k.impulse != Vec3::ZERO).expect("the rider never caught the car");
+    let strikes: Vec<usize> = (first_push + REVERSES_AFTER..run.ticks.len()).filter(|&t| run.ticks[t].impacts > 0).collect();
+    assert!(!strikes.is_empty(), "the car its driver reversed into him never struck him");
 }

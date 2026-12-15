@@ -1,4 +1,4 @@
-// Modified by xdyujx for GTA VI (vise-skate), 2026-12-13: a proxy strikes by the host's own motion (`own`), not the solve's carry of it; 2026-12-14: exchange_bound, begins_placed; the approach at the contact points and an overlap deeper than it explains (Approach), the body's own weight, ContactEpisodes; the two-body reduced mass and the body's ground in exchange_bound, a host-driven impact a hit, ground_after_bound; a hit's collision once across its solves (ContactEpisodes), ending when the two part; a body's motion its pushes explain (PushEcho) no strike. Apache-2.0, see runtime/NOTICE.
+// Modified by xdyujx for GTA VI (vise-skate), 2026-12-13: a proxy strikes by the host's own motion (`own`), not the solve's carry of it; 2026-12-14: exchange_bound, begins_placed; the approach at the contact points and an overlap deeper than it explains (Approach), the body's own weight, ContactEpisodes; the two-body reduced mass and the body's ground in exchange_bound, a host-driven impact a hit, ground_after_bound; a hit's collision once across its solves (ContactEpisodes), ending when the two part; a body's motion its pushes explain (PushEcho: one summed push a tick, signed work, no more than the motion GTA shows, measured along the normal) no strike. Apache-2.0, see runtime/NOTICE.
 //! SkateV: impacts driven by a foreign host's moving bodies (GTA vehicles and
 //! props joining the board/skater solve as attached proxies, skate-host
 //! `host_bodies`), resolved before the shared solve as a two-body rigid
@@ -100,37 +100,95 @@ pub struct HostImpact {
     pub reports: Vec<SkeletonContactReport>,
 }
 
-/// The energy (J) the rider's recent pushes added to a host body. A body sprung on its ground (a car on its
-/// suspension) gives back no more than it was given, so its motion toward the rider within the speed that energy
-/// allows (`at`) may be his pushes returning, not its host driving it. A push against a body's motion (stopping a car
-/// driven into him) takes energy out and stores none.
+/// One tick's pushes on a host body, summed: the net impulse (N s) and its moment about the body's centre (N m s).
+/// The energy a push adds grows with its square, so the rows of one tick count as the one push they make together.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Push {
+    impulse: Vector3,
+    moment: Vector3,
+}
+
+impl Push {
+    /// With one more push: `impulse` at world `point` on a body whose centre is at `centre`.
+    pub fn add(self, impulse: Vector3, point: Vector3, centre: Vector3) -> Self {
+        let moment = cross(sub(v(point), v(centre)), v(impulse));
+        let sum = |a: Vector3, b: V| Vector3::new(a.x + b[0] as f32, a.y + b[1] as f32, a.z + b[2] as f32);
+        Push { impulse: sum(self.impulse, v(impulse)), moment: sum(self.moment, moment) }
+    }
+
+    pub fn is_none(&self) -> bool {
+        self.impulse == Vector3::ZERO && self.moment == Vector3::ZERO
+    }
+}
+
+/// The energy (J) the rider's pushes left in a host body. A body sprung on its ground (a parked car on its suspension)
+/// gives back no more than it holds, so its motion toward the rider within what that energy allows along their
+/// contact's normal (`along`) may be his pushes returning, not its host driving it.
+/// - A push adds the work it does on the body, signed (`with`): one against its motion (the body giving its energy
+///   back to him) takes energy out.
+/// - It holds no more than GTA has shown it moving with since GTA took the pushes up (`seen`): the most kinetic energy
+///   of its reports. A push GTA damped or did not apply left less than its work.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct PushEcho {
-    energy: f32,
+    /// The pushes' work, from what it held before each push.
+    work: f32,
+    /// The most kinetic energy GTA has reported for the body since it took the pushes up (none until it has).
+    shown: Option<f32>,
 }
 
 impl PushEcho {
-    /// With one more push: `impulse` (N s) at world `point` on `body`, moving as its rates say before the push.
-    pub fn with(self, impulse: Vector3, point: Vector3, body: &BodySnapshot) -> Self {
+    /// With one tick's pushes `push` on `body`, moving as its rates say before them: the work they do on it,
+    /// J.v + L.w + (|J|^2/m + L.I^-1 L)/2, never leaving less than nothing.
+    pub fn with(self, push: Push, body: &BodySnapshot) -> Self {
         let inverse_mass = body.inertia.inverse_mass as f64;
-        if !(inverse_mass > 0.0 && inverse_mass.is_finite()) {
+        if !(inverse_mass > 0.0 && inverse_mass.is_finite()) || push.is_none() {
             return self;
         }
-        let (j, r) = (v(impulse), sub(v(point), v(body.rates.position)));
-        let before = add(v(body.rates.linear_velocity), cross(v(body.rates.angular_velocity), r));
-        let turn = cross(r, j);
-        let added = dot(j, before) + 0.5 * (dot(j, j) * inverse_mass + dot(turn, mul(&rows(body.rates.world_inverse_inertia), turn)));
-        PushEcho { energy: self.energy + added.max(0.0) as f32 }
+        let (j, l) = (v(push.impulse), v(push.moment));
+        let work = dot(j, v(body.rates.linear_velocity))
+            + dot(l, v(body.rates.angular_velocity))
+            + 0.5 * (dot(j, j) * inverse_mass + dot(l, mul(&rows(body.rates.world_inverse_inertia), l)));
+        PushEcho { work: (self.energy() as f64 + work).max(0.0) as f32, shown: None }
     }
 
-    /// The fastest a point at `offset` from `body`'s centre can move with that energy: all of it in the motion that
-    /// point's speed takes least of (|v + w x r| <= sqrt(2 E (1/m + |r|^2 / I_min))).
-    fn at(&self, offset: V, body: &BodySnapshot) -> f64 {
-        let t = body.inertia.inverse_tensor;
-        let turning = [t.x, t.y, t.z].into_iter().filter(|i| i.is_finite()).fold(0.0f32, f32::max) as f64;
-        let inverse_mass = body.inertia.inverse_mass as f64;
-        (2.0 * self.energy as f64 * (inverse_mass + dot(offset, offset) * turning)).max(0.0).sqrt()
+    /// With GTA's report of the body: its `kinetic` energy (`kinetic_energy`), and whether GTA has `taken_up` the
+    /// pushes (no carry of them is left in the solve). Until it has, the report is from before them.
+    pub fn seen(self, kinetic: f32, taken_up: bool) -> Self {
+        let shown = taken_up.then(|| self.shown.map_or(kinetic, |most| most.max(kinetic)));
+        PushEcho { shown, ..self }
     }
+
+    /// What it holds (J).
+    pub fn energy(&self) -> f32 {
+        self.shown.map_or(self.work, |most| self.work.min(most))
+    }
+
+    /// The fastest the body's point at `offset` from its centre can move along `normal` with that energy:
+    /// sqrt(2 E n.K n), K the body's compliance at that point (1/m + (r x n).I^-1 (r x n)).
+    fn along(&self, offset: V, normal: V, body: &BodySnapshot) -> f64 {
+        let turn = cross(offset, normal);
+        let compliance = body.inertia.inverse_mass as f64 + dot(turn, mul(&rows(body.rates.world_inverse_inertia), turn));
+        (2.0 * self.energy() as f64 * compliance / dot(normal, normal)).max(0.0).sqrt()
+    }
+}
+
+/// A body's kinetic energy (J) as its rates say: (m |v|^2 + w.I w) / 2. An axis it does not turn about adds none.
+pub fn kinetic_energy(body: &BodySnapshot) -> f32 {
+    let inverse_mass = body.inertia.inverse_mass as f64;
+    if !(inverse_mass > 0.0 && inverse_mass.is_finite()) {
+        return 0.0;
+    }
+    let linear = v(body.rates.linear_velocity);
+    let w = v(body.rates.angular_velocity);
+    let axes = rows(body.rates.basis);
+    let t = v(body.inertia.inverse_tensor);
+    let turning: f64 = (0..3)
+        .map(|k| {
+            let about = (0..3).map(|i| axes[i][k] * w[i]).sum::<f64>();
+            if t[k] > 0.0 && t[k].is_finite() { about * about / t[k] } else { 0.0 }
+        })
+        .sum();
+    (0.5 * (dot(linear, linear) / inverse_mass + turning)) as f32
 }
 
 /// `proxies`: the host bodies of this solve, Attached(`proxy_base` + i) in
@@ -238,7 +296,7 @@ pub fn resolve(
             let rider_point = add(velocity, cross(spin, sub(pa, com)));
             let closing = dot(sub(host, rider_point), n);
             let separation = dot(sub(pa, pb), n);
-            let returning = echo.get(proxy).map_or(0.0, |e| e.at(sub(pb, x), &body));
+            let returning = echo.get(proxy).map_or(0.0, |e| e.along(sub(pb, x), n, &body));
             let hit = both_ways.get(proxy).copied().unwrap_or(false) || dot(driven, n) > returning;
             if !(hit && closing > 0.0 && separation <= closing * dt as f64) {
                 continue;

@@ -142,12 +142,17 @@ fn only_the_hosts_own_motion_strikes() {
     assert_eq!(driving.len(), 1, "a host driving its body into the rider strikes, carried or not");
 }
 
+/// The echo of one tick's push `impulse` on `body` where the rider meets it in `scene` (its point on the body).
+fn pushed(body: &BodySnapshot, impulse: Vector3, contact: &BoardCollision) -> PushEcho {
+    PushEcho::default().with(Push::default().add(impulse, contact.contact.position_on_b, body.rates.position), body)
+}
+
 #[test]
 fn a_parked_car_rocking_back_from_our_push_is_not_a_strike() {
     // Arrange: a tick ago the rider pushed the parked 1200 kg car away with 233.8 N s where they touch; on its
     // suspension it rocks back toward him at the speed that push gave it, while he walks into it at 1 m/s
-    let (_, pushed, c_pushed) = scene(Vector3::ZERO, Vector3::ZERO, 0.0);
-    let echo = PushEcho::default().with(Vector3::new(-233.8, 0.0, 0.0), c_pushed.contact.position_on_b, &pushed);
+    let (_, parked, c_parked) = scene(Vector3::ZERO, Vector3::ZERO, 0.0);
+    let echo = pushed(&parked, Vector3::new(-233.8, 0.0, 0.0), &c_parked);
     let rebound = Vector3::new(233.8 / 1200.0, 0.0, 0.0);
     let (mut walking, rocking, c_rocking) = scene(Vector3::new(-1.0, 0.0, 0.0), rebound, 0.0);
     let (mut standing, driven, c_driven) = scene(Vector3::ZERO, Vector3::new(3.0, 0.0, 0.0), 0.02);
@@ -162,11 +167,44 @@ fn a_parked_car_rocking_back_from_our_push_is_not_a_strike() {
 }
 
 #[test]
+fn a_car_driven_in_faster_than_our_push_returns_along_the_normal_still_strikes() {
+    // Arrange: our 233.8 N s push on the parked 1200 kg car, square on through its centre, can send it back along the
+    // normal at no more than 233.8 / 1200 = 0.195 m/s; its driver brings it at him at 0.6 m/s
+    let (_, parked, c_parked) = scene(Vector3::ZERO, Vector3::ZERO, 0.0);
+    let echo = pushed(&parked, Vector3::new(-233.8, 0.0, 0.0), &c_parked);
+    let (mut standing, driven, c_driven) = scene(Vector3::ZERO, Vector3::new(0.6, 0.0, 0.0), 0.0);
+
+    // Act
+    let driven_in = resolve(&mut [driven], 1, &[false], &[Vector3::new(0.6, 0.0, 0.0)], &[echo], &[c_driven], &mut [&mut standing], &mut [], 1, 1.0 / 60.0);
+
+    // Assert
+    assert_eq!(driven_in.len(), 1, "{echo:?}");
+}
+
+#[test]
+fn aligned_rows_in_one_tick_are_one_push() {
+    // Arrange: the 233.8 N s push came as four aligned rows of a quarter each in the same tick (wheels and limbs)
+    let (_, parked, c_parked) = scene(Vector3::ZERO, Vector3::ZERO, 0.0);
+    let rows = (0..4).fold(Push::default(), |push, _| {
+        push.add(Vector3::new(-233.8 / 4.0, 0.0, 0.0), c_parked.contact.position_on_b, parked.rates.position)
+    });
+    let echo = PushEcho::default().with(rows, &parked);
+    let rebound = Vector3::new(233.8 / 1200.0, 0.0, 0.0);
+    let (mut walking, rocking, c_rocking) = scene(Vector3::new(-1.0, 0.0, 0.0), rebound, 0.0);
+
+    // Act
+    let rocking_back = resolve(&mut [rocking], 1, &[false], &[rebound], &[echo], &[c_rocking], &mut [&mut walking], &mut [], 1, 1.0 / 60.0);
+
+    // Assert
+    assert!(rocking_back.is_empty(), "the four rows gave it the one push's energy: {echo:?}");
+}
+
+#[test]
 fn a_push_that_stopped_a_car_driven_into_him_explains_none_of_its_motion() {
     // Arrange: the car came at him at 4 m/s and his push stopped it (4800 N s against it); GTA has not taken the push
     // up and still drives it in at 4 m/s
     let (_, coming, c_coming) = scene(Vector3::ZERO, Vector3::new(4.0, 0.0, 0.0), 0.0);
-    let echo = PushEcho::default().with(Vector3::new(-4800.0, 0.0, 0.0), c_coming.contact.position_on_b, &coming);
+    let echo = pushed(&coming, Vector3::new(-4800.0, 0.0, 0.0), &c_coming);
     let (mut standing, driven, c_driven) = scene(Vector3::ZERO, Vector3::new(4.0, 0.0, 0.0), 0.02);
 
     // Act
@@ -174,6 +212,41 @@ fn a_push_that_stopped_a_car_driven_into_him_explains_none_of_its_motion() {
 
     // Assert: stopping it stored nothing in it that could come back
     assert_eq!(still_driven_in.len(), 1, "{echo:?}");
+}
+
+#[test]
+fn a_push_against_its_swing_takes_the_echo_back_out() {
+    // Arrange: a push gave the parked car its echo; it swings back at him at the speed the push gave it
+    let (_, parked, c_parked) = scene(Vector3::ZERO, Vector3::ZERO, 0.0);
+    let echo = pushed(&parked, Vector3::new(-233.8, 0.0, 0.0), &c_parked);
+    let (_, swinging_back, c_swinging) = scene(Vector3::ZERO, Vector3::new(233.8 / 1200.0, 0.0, 0.0), 0.0);
+
+    // Act: he stops it with the same push
+    let stopped = echo.with(Push::default().add(Vector3::new(-233.8, 0.0, 0.0), c_swinging.contact.position_on_b, swinging_back.rates.position), &swinging_back);
+
+    // Assert: the energy it held came back to him
+    assert!(echo.energy() > 20.0 && stopped.energy().abs() < 1e-2, "{echo:?} then {stopped:?}");
+}
+
+#[test]
+fn an_echo_holds_no_more_than_the_motion_gta_shows_after_taking_the_push_up() {
+    // Arrange: a push gives the parked car its echo; GTA lags the push for two reports, then takes it up with 60% of
+    // its work in the car's motion (its suspension took the rest), and the car swings on: its kinetic energy is gone at
+    // the turn (its spring holds it) and comes back to half on the swing back
+    let (_, parked, c_parked) = scene(Vector3::ZERO, Vector3::ZERO, 0.0);
+    let echo = pushed(&parked, Vector3::new(-233.8, 0.0, 0.0), &c_parked);
+    let given = echo.energy();
+    let reports = [(0.0, false), (0.0, false), (0.6 * given, true), (0.3 * given, true), (0.0, true), (0.5 * given, true)];
+
+    // Act
+    let held: Vec<f32> = reports.iter().scan(echo, |e, &(kinetic, taken_up)| {
+        *e = e.seen(kinetic, taken_up);
+        Some(e.energy() / given)
+    }).collect();
+
+    // Assert
+    let expected = [1.0, 1.0, 0.6, 0.6, 0.6, 0.6];
+    assert!(held.iter().zip(expected).all(|(h, e)| (h - e).abs() < 1e-4), "{held:?}");
 }
 
 // exchange_bound: what a rider of 200 kg can have given a host body in one 1/60 s solve. Skate space: +y up.

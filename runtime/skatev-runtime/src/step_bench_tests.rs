@@ -83,7 +83,7 @@ fn props(n: usize, at: [f32; 3], r: f32) -> (Vec<HostBody>, Vec<([[f32; 3]; 3], 
             collision_group: 0,
             volumes: Vec::new(),
             shape_orientation: [0.0, 0.0, 0.0, 1.0],
-            no_reply: false,
+            no_reply: false, driven: false,
         });
     }
     (bodies, tris)
@@ -385,7 +385,7 @@ fn step_bench_contact() {
                 collision_group: 0,
                 volumes: Vec::new(),
                 shape_orientation: [0.0, 0.0, 0.0, 1.0],
-                no_reply: false,
+                no_reply: false, driven: false,
             }]);
         });
     }
@@ -429,7 +429,7 @@ fn step_bench_city() {
             let tag = 0x4000_0100 | i as u32;
             dense_box(c, [1.0, 0.75, 2.2], 9, tag, &mut t); // 972 triangles a car
             b.push(HostBody { tag, position: c, orientation: [0.0, 0.0, 0.0, 1.0], linear_velocity: [0.0; 3], angular_velocity: [0.0; 3],
-                inverse_mass: 0.0, inverse_inertia: [0.0; 3], collision_group: 0, volumes: Vec::new(), shape_orientation: [0.0, 0.0, 0.0, 1.0], no_reply: false });
+                inverse_mass: 0.0, inverse_inertia: [0.0; 3], collision_group: 0, volumes: Vec::new(), shape_orientation: [0.0, 0.0, 0.0, 1.0], no_reply: false, driven: false });
         }
         (b, t)
     };
@@ -442,7 +442,7 @@ fn step_bench_city() {
             let tag = 0x4000_0200 | i as u32;
             dense_box(c, [0.4, 0.4, 0.4], 3, tag, &mut t); // 108 triangles a prop (~3k in all with the cars' share)
             b.push(HostBody { tag, position: c, orientation: [0.0, 0.0, 0.0, 1.0], linear_velocity: [0.0; 3], angular_velocity: [0.0; 3],
-                inverse_mass: 0.0, inverse_inertia: [0.0; 3], collision_group: 0, volumes: Vec::new(), shape_orientation: [0.0, 0.0, 0.0, 1.0], no_reply: false });
+                inverse_mass: 0.0, inverse_inertia: [0.0; 3], collision_group: 0, volumes: Vec::new(), shape_orientation: [0.0, 0.0, 0.0, 1.0], no_reply: false, driven: false });
         }
         (b, t)
     };

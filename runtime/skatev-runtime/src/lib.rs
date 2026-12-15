@@ -2004,6 +2004,8 @@ pub const SV_BODY_HELD: u32 = 1;
 /// Mission entity or mover: the solve does not carry it, and its impulses are reported flagged
 /// (`SvDynamicImpulse::body_flags`), never to be applied.
 pub const SV_BODY_NO_REPLY: u32 = 2;
+/// A vehicle with someone in the driver seat: its motion is its driver's, never the rider's pushes coming back.
+pub const SV_BODY_DRIVEN: u32 = 4;
 
 /// Impulse the board/skater applied to a host entity (contact exchange).
 /// GTA world space; newton-seconds. `mass_kg` is the mass the solve used
@@ -2399,6 +2401,7 @@ mod tests {
             mass_kg: 0.,
             held: false,
             no_reply: true,
+            driven: false,
         };
         dynamic::publish_static_sources(Some([(0x2000_0005, (Arc::new(m), body))].into_iter().collect()));
         let rt = 1usize as *const c_void; // not dereferenced: the copy is process-wide

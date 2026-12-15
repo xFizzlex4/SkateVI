@@ -199,7 +199,7 @@ pub fn bodies(parts: &[PedPart]) -> Vec<skate_host::bridge::HostBody> {
             collision_group: skate_host::bridge::CHARACTER_GROUP,
             volumes: ped.iter().map(|p| p.primitive()).collect(),
             shape_orientation: [0.0, 0.0, 0.0, 1.0],
-            no_reply: false,
+            no_reply: false, driven: false,
         });
     }
     out

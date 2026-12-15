@@ -15,12 +15,14 @@ struct Facts {
     bool mission;    // mission entity a script owns (not one claimed by our keep-cars)
     bool mover;      // script-animated mover (the tier; no game-state signal for it yet)
     float mass_kg;   // _GET_ENTITY_MASS; <= 0, NaN or -1 (not read) = no usable mass
+    bool driven = false;  // a vehicle with someone in the driver seat (IS_VEHICLE_SEAT_FREE(vehicle, -1) is false)
 };
 
 inline uint32_t body_flags(const Facts& f) {
     uint32_t fl = 0;
     if (f.frozen || f.mover || !(f.mass_kg > 0.0f)) fl |= SV_BODY_HELD;
     if (f.mission || f.mover) fl |= SV_BODY_NO_REPLY;
+    if (f.driven) fl |= SV_BODY_DRIVEN;
     return fl;
 }
 

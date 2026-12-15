@@ -59,6 +59,8 @@ pub struct HostBody {
     /// Mission entity or mover (`SV_BODY_NO_REPLY`): its impulses are reported flagged, never to be applied, and the
     /// solve does not carry it.
     pub no_reply: bool,
+    /// A vehicle someone drives (`SV_BODY_DRIVEN`).
+    pub driven: bool,
 }
 
 impl HostBody {
@@ -80,7 +82,8 @@ impl HostBody {
             .then(|| v(b.grab_point))
             .filter(|p| p.is_finite());
         Some(Self { model: b.model_hash, position, axes, fallback, allow_box: b.flags & 1 != 0, velocity, grab_point,
-            mass_kg: b.mass_kg, held: b.body_flags & crate::SV_BODY_HELD != 0, no_reply: b.body_flags & crate::SV_BODY_NO_REPLY != 0 })
+            mass_kg: b.mass_kg, held: b.body_flags & crate::SV_BODY_HELD != 0, no_reply: b.body_flags & crate::SV_BODY_NO_REPLY != 0,
+            driven: b.body_flags & crate::SV_BODY_DRIVEN != 0 })
     }
 
     /// A model-space point in GTA space.
@@ -456,6 +459,7 @@ impl Templates {
                 volumes: Vec::new(),
                 shape_orientation: if entity_frame_in_body.is_finite() { entity_frame_in_body.to_array() } else { [0.0, 0.0, 0.0, 1.0] },
                 no_reply: b.no_reply,
+                driven: b.driven,
             });
         }
         out
@@ -955,7 +959,7 @@ mod tests {
 
     fn body(model: u32) -> HostBody {
         let fallback = HostBox { tag: 19, center: Vec3::ZERO, rotation: Quat::IDENTITY, half_extents: Vec3::ONE };
-        HostBody { model, position: Vec3::ZERO, axes: [Vec3::X, Vec3::Y, Vec3::Z], fallback, allow_box: true, velocity: None, grab_point: None, mass_kg: 0.0, held: false, no_reply: false }
+        HostBody { model, position: Vec3::ZERO, axes: [Vec3::X, Vec3::Y, Vec3::Z], fallback, allow_box: true, velocity: None, grab_point: None, mass_kg: 0.0, held: false, no_reply: false, driven: false }
     }
 
     /// The models in the runtime cache file (None: missing or invalid).
@@ -1763,7 +1767,7 @@ mod tests {
     #[test]
     fn exact_bounds_preserve_gaps_and_full_affine_transform() {
         let fallback = HostBox { tag: 0x21234567, center: Vec3::ZERO, rotation: Quat::IDENTITY, half_extents: Vec3::ONE };
-        let body = HostBody { model: 1, position: Vec3::new(10.,20.,30.), axes: [Vec3::Y*2., -Vec3::X, Vec3::Z], fallback, allow_box: true, velocity: None, grab_point: None, mass_kg: 0.0, held: false, no_reply: false };
+        let body = HostBody { model: 1, position: Vec3::new(10.,20.,30.), axes: [Vec3::Y*2., -Vec3::X, Vec3::Z], fallback, allow_box: true, velocity: None, grab_point: None, mass_kg: 0.0, held: false, no_reply: false, driven: false };
         let (points, tag) = body.transform(&[[2.,0.,0.], [2.,1.,0.], [2.,0.,1.]]);
         assert_eq!(tag, 0xA1234567);
         assert_eq!(points, [[10.,30.,-24.], [9.,30.,-24.], [10.,31.,-24.]]);
@@ -1778,7 +1782,7 @@ mod tests {
         t.extents.insert(7, (Vec3::new(-1.0, -2.5, -0.6), Vec3::new(1.0, 2.5, 0.8)));
         let fallback = HostBox { tag: 0x0000_0042, center: Vec3::ZERO, rotation: Quat::IDENTITY, half_extents: Vec3::ONE };
         let body = HostBody { model: 7, position: Vec3::new(10.0, 20.0, 1.0), axes: [Vec3::X, Vec3::Y, Vec3::Z], fallback,
-            allow_box: false, velocity: Some((Vec3::new(0.0, 5.0, 0.0), Vec3::ZERO)), grab_point: Some(Vec3::new(10.2, 17.6, 0.7)), mass_kg: 0.0, held: false, no_reply: false };
+            allow_box: false, velocity: Some((Vec3::new(0.0, 5.0, 0.0), Vec3::ZERO)), grab_point: Some(Vec3::new(10.2, 17.6, 0.7)), mass_kg: 0.0, held: false, no_reply: false, driven: false };
         let lines = t.grab_lines(&[body.clone()]);
         assert_eq!(lines.len(), 1);
         let l = &lines[0];
@@ -1840,7 +1844,7 @@ mod tests {
         let fallback = HostBox { tag: 9, center: Vec3::new(5.0, 6.0, 1.0), rotation: Quat::IDENTITY, half_extents: Vec3::new(1.0, 2.0, 0.5) };
         HostBody { model: 0xeb70965f, position: Vec3::new(5.0, 6.0, 0.3), axes: [Vec3::X, Vec3::Y, Vec3::Z], fallback,
             allow_box: true, velocity: Some((Vec3::new(0.0, 8.0, 0.0), Vec3::new(0.0, 0.0, 0.5))), grab_point: None,
-            mass_kg, held, no_reply: false }
+            mass_kg, held, no_reply: false, driven: false }
     }
 
     fn bare_templates() -> Templates {
@@ -1910,6 +1914,22 @@ mod tests {
 
         assert_eq!((held.mass_kg, held.held, held.no_reply), (42.0, true, false));
         assert_eq!((no_reply.held, no_reply.no_reply), (false, true));
+    }
+
+    #[test]
+    fn a_vehicle_someone_drives_reaches_the_solve_as_driven() {
+        // Arrange
+        let axis = |x, y, z| crate::SvVec3 { x, y, z };
+        let mut abi = crate::SvDynamicBody { right: axis(1.0, 0.0, 0.0), forward: axis(0.0, 1.0, 0.0), up: axis(0.0, 0.0, 1.0), mass_kg: 1530.0, body_flags: crate::SV_BODY_DRIVEN, ..Default::default() };
+        abi.fallback.rotation.w = 1.0;
+
+        // Act
+        let body = HostBody::from_abi(&abi).unwrap();
+        let p = bare_templates().proxies(std::slice::from_ref(&body));
+
+        // Assert
+        assert!(body.driven && !body.held && !body.no_reply);
+        assert!(p[0].driven);
     }
 
     #[test]

@@ -26,6 +26,8 @@
 //     index) and GET_PED_BONE_COORDS 0xBF1794B1E83F8039 (h, i32 id16, v3 offset -> v3) [game: board.cpp hand bone and
 //     the skeleton probe on the player; NPCs: first use here]. sv_set_ped_parts (SK8V ABI 8, SvPedPart 108 bytes):
 //     optional export, looked up next to sv_set_dynamic_bodies.
+//   IS_VEHICLE_SEAT_FREE 0x355B131B1FAD3E4E: h vehicle, i32 seat -> b [vise-doc natives-verified "h,i32->b", seat -1 =
+//     the driver, as in GTA V]. A vehicle whose driver seat is taken is sent SV_BODY_DRIVEN.
 
 #include "world_dynamic.hpp"
 
@@ -107,6 +109,7 @@ constexpr uint64_t GET_ENTITY_MASS = 0xA558E927B96DD88Cull;          // h -> f32
 constexpr uint64_t IS_ENTITY_STATIC = 0x5F09479E79B97520ull;         // h -> b
 constexpr uint64_t IS_ENTITY_FROZEN = 0xA848BFF0F7C2B682ull;         // h -> b
 constexpr uint64_t DOES_ENTITY_HAVE_PHYSICS = 0x4D5F4AE35AED4C0Eull;  // h -> b
+constexpr uint64_t IS_VEHICLE_SEAT_FREE = 0x355B131B1FAD3E4Eull;      // h vehicle, i32 seat -> b
 }  // namespace nh
 
 constexpr int32_t kBumperR = static_cast<int32_t>(0x8D48FD33u);  // joaat("bumper_r")
@@ -256,6 +259,7 @@ struct Track {
     uint32_t mass_parts = 0;     // broken children (low 16 bits of inst_parts) when the mass was read
     uint32_t mass_inst = 0;      // inst_key when the mass was read
     bool f_static = false, f_frozen = false, f_mission = false;
+    bool f_driven = false;  // a vehicle whose driver seat is taken
     ULONGLONG facts_t = 0;       // tick of the last facts read (0 never)
 };
 
@@ -785,6 +789,13 @@ void refresh_facts(Track& t, ULONGLONG now) {
     t.f_static = ent_bool(nh::IS_ENTITY_STATIC, t.h, "IS_ENTITY_STATIC");
     t.f_frozen = ent_bool(nh::IS_ENTITY_FROZEN, t.h, "_IS_ENTITY_FROZEN");
     t.f_mission = t.keep != 1 && ent_bool(nh::IS_ENTITY_A_MISSION_ENTITY, t.h, "IS_ENTITY_A_MISSION_ENTITY");
+    if (t.kind == kKindVehicle) {
+        vise::NativeCall c;
+        c.push_handle(t.h);
+        c.push_i32(-1);  // the driver seat
+        // a failed read counts as driven: its motion stays a strike, as before the runtime knew of drivers
+        t.f_driven = !(nat(nh::IS_VEHICLE_SEAT_FREE, c, "IS_VEHICLE_SEAT_FREE") && c.return_bool(0));
+    }
     const uint8_t bits = (t.f_static ? 1 : 0) | (t.f_frozen ? 2 : 0);
     if (!s.facts_logged.insert({t.model, bits}).second) return;  // each distinct (model, static, frozen) logs once
     const bool phys = ent_bool(nh::DOES_ENTITY_HAVE_PHYSICS, t.h, "DOES_ENTITY_HAVE_PHYSICS");
@@ -805,7 +816,7 @@ void sync_held(Track& t) {
 bool following(const Track& t, ULONGLONG now) { return t.rb_active || now < t.rb_follow_until; }
 
 uint32_t track_flags(const Track& t) {
-    return propstate::body_flags({t.f_static, t.f_frozen, t.f_mission, t.tier == mover::kMover, t.mass_kg}) |
+    return propstate::body_flags({t.f_static, t.f_frozen, t.f_mission, t.tier == mover::kMover, t.mass_kg, t.f_driven}) |
            (held_by_gta(t) ? SV_BODY_HELD : 0u);
 }
 
