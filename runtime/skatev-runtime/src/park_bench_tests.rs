@@ -1,6 +1,6 @@
-// Modified by xdyujx for GTA VI (vise-skate), 2026-12-13: new file, step and rebuild cost at a dense skatepark (GTA VI
+// Modified by xdyujx for GTA VI (vise-skate), 2026-12-14: moving triangles carry the runtime's edge data (task 8); 2026-12-13: new file, step and rebuild cost at a dense skatepark (GTA VI
 // port; Apache-2.0, see NOTICE).
-//! 2026-12-13: the skatepark around GTA (-914, 169) ran the step at 18-28 ms (450k-510k area triangles, ~5k rails)
+//! The skatepark around GTA (-914, 169) ran the step at 18-28 ms (450k-510k area triangles, ~5k rails)
 //! against ~8 ms elsewhere, and its area rebuild took ~14 s. Built here from the world-cache tiles: the area build's
 //! stages, Skate's collision build, then riders pushed through the park from several spawn points, timed per tick.
 //! SKATEV_DATA_ROOT=<dir>\assets SKATEV_TILES=<tiles> cargo test --release -p skatev-runtime park_bench -- --ignored --nocapture
@@ -61,21 +61,50 @@ pub(crate) fn ride_controls(i: u32) -> Controls {
     Controls { buttons, left: [steer, 0], ..Default::default() }
 }
 
-fn data_root() -> Option<std::path::PathBuf> {
-    Some(std::env::var_os("SKATEV_DATA_ROOT")?.into())
+/// This thread's CPU cycles (QueryThreadCycleTime, TSC units) and the TSC, so the
+/// bench can report CPU time per step next to wall time (the machine may be loaded: the game running).
+#[cfg(windows)]
+fn cpu_cycles() -> u64 {
+    unsafe extern "system" {
+        fn GetCurrentThread() -> isize;
+        fn QueryThreadCycleTime(thread: isize, cycles: *mut u64) -> i32;
+    }
+    let mut c = 0u64;
+    unsafe { QueryThreadCycleTime(GetCurrentThread(), &mut c) };
+    c
 }
+#[cfg(not(windows))]
+fn cpu_cycles() -> u64 {
+    0
+}
+fn tsc() -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        unsafe { core::arch::x86_64::_rdtsc() }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        0
+    }
+}
+
 
 #[test]
 #[ignore = "needs SKATEV_DATA_ROOT and SKATEV_TILES"]
 fn park_bench() {
-    let Some(root) = data_root() else { return eprintln!("SKATEV_DATA_ROOT unset: skipped") };
+    let root = crate::skate_data_root();
     let Some(tiles) = std::env::var_os("SKATEV_TILES").map(std::path::PathBuf::from) else { return eprintln!("SKATEV_TILES unset") };
     let t = std::time::Instant::now();
-    let input = crate::bake_tests::area_input(&tiles, PARK);
+    // SKATEV_PARK="x,y" builds around another GTA point (default PARK)
+    let park: [f32; 2] = std::env::var("SKATEV_PARK").ok().map_or(PARK, |v| {
+        let f: Vec<f32> = v.split(',').map(|x| x.trim().parse().unwrap()).collect();
+        [f[0], f[1]]
+    });
+    let input = crate::bake_tests::area_input(&tiles, park);
     println!("input: {} triangles in {} ms", input.len(), t.elapsed().as_millis());
     let mut cache = crate::reuse::AreaCache::default();
     let t = std::time::Instant::now();
-    let a = crate::world::build_area_reusing(Vec3::new(PARK[0], PARK[1], 0.0), input.iter().copied(), &mut cache);
+    let a = crate::world::build_area_reusing(Vec3::new(park[0], park[1], 0.0), input.iter().copied(), &mut cache);
     println!("area build {} ms: {} triangles, {} rails; {}", t.elapsed().as_millis(), a.triangles.len(), a.rails.len(), a.note);
     // SKATEV_PARK_PROPS=<metres>: the triangles that close to the park centre become moving host geometry (as if the
     // park's ramps were props with live shapes), the rest stays static
@@ -94,7 +123,7 @@ fn park_bench() {
     let t = std::time::Instant::now();
     let mut s = Session::new_tagged(&root, stat, stat_tags, a.rails.clone(), [0.0; 3], 0.0).unwrap();
     if !moving.is_empty() {
-        println!("{} triangles as moving host geometry", s.set_dynamic_surfaces(&moving));
+        println!("{} triangles as moving host geometry", s.set_dynamic_surfaces(&crate::dynamic::edged(&moving)));
     }
     println!("session {} ms", t.elapsed().as_millis());
     let b = s.collision_builder();
@@ -102,8 +131,15 @@ fn park_bench() {
     let p = b.build_tagged(a.triangles.clone(), a.tags.clone(), a.rails.clone()).unwrap();
     println!("collision build (skate) {} ms", t.elapsed().as_millis());
     drop(p);
+    // SKATEV_WC=<mask> rides with that world-collision mask (the plugin rides with
+    // 4, or 6 with deck_coll_skating=1; 3 = retail, the default here)
+    if let Some(m) = std::env::var("SKATEV_WC").ok().and_then(|v| v.parse().ok()) {
+        skate_host::bridge::WORLD_COLLISION.store(m, std::sync::atomic::Ordering::Relaxed);
+        println!("world collision mask {m}");
+    }
     let ticks: u32 = std::env::var("SKATEV_TICKS").ok().and_then(|v| v.parse().ok()).unwrap_or(600);
     let (mut all, mut n_all) = (0.0f64, 0u32);
+    let (mut cyc_all, t_run, tsc_run) = (0u64, std::time::Instant::now(), tsc());
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let mut mix = |v: u32| {
         for b in v.to_le_bytes() {
@@ -117,7 +153,9 @@ fn park_bench() {
         let (mut sum, mut worst) = (0.0f64, 0.0f64);
         for i in 0..ticks {
             let t = std::time::Instant::now();
+            let c0 = cpu_cycles();
             s.tick(ride_controls(i)).unwrap();
+            cyc_all += cpu_cycles().wrapping_sub(c0);
             let ms = t.elapsed().as_secs_f64() * 1000.0;
             sum += ms;
             worst = worst.max(ms);
@@ -138,7 +176,12 @@ fn park_bench() {
             println!("   {k:<24} ticks {n:4}  avg {:6.2} ms  worst {worst:6.2} ms", sum / *n as f64);
         }
     }
-    println!("ALL spawns: step avg {:.2} ms over {n_all} ticks; deck fingerprint {h:016x}", all / n_all.max(1) as f64);
+    let tsc_hz = tsc().wrapping_sub(tsc_run) as f64 / t_run.elapsed().as_secs_f64();
+    println!(
+        "ALL spawns: step avg {:.2} ms (CPU {:.2} ms) over {n_all} ticks; deck fingerprint {h:016x}",
+        all / n_all.max(1) as f64,
+        cyc_all as f64 / tsc_hz * 1000.0 / n_all.max(1) as f64
+    );
 }
 
 /// A map of the park: floor height (dm digits) and slope marks on a 3 m grid, to pick spawns in bowls / transitions.

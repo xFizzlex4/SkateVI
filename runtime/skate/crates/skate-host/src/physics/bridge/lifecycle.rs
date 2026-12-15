@@ -1,3 +1,4 @@
+// Modified by xdyujx for GTA VI (vise-skate), 2026-12-14: activate_offboard ends the rider's host contacts. Apache-2.0, see runtime/NOTICE.
 //! SkateV lifecycle entry points (overlay patch 0007). Entry points only:
 //! nothing here changes how Skate simulates once it runs.
 //!
@@ -60,6 +61,7 @@ impl Session {
         transform[3][3] = 0.;
         self.skater.player_input.request_teleport(transform)?;
         self.skater.teleport_state.request_manual(transform, false);
+        self.physics.host_bodies.episodes.forget();
         // Bail recovery starts from here, not from an earlier entry elsewhere
         // in Los Santos (whose collision is no longer loaded).
         let stance = self.skater.animation.checkpoint_stance();

@@ -8,10 +8,9 @@
 //   _DOES_ITEM_HAVE_VALID_BASE 0x36387E8742391C9B (u64 -> b), _GET_ENTITY_FROM_ITEM 0x2B1050F111FB3F50 (u64 -> h),
 //   DOES_ENTITY_EXIST 0xD1F0E9882BD42914, GET_ENTITY_MODEL 0x6DEF2C9A2589560C (h -> u64 key),
 //   DESTROY_ITEMSET 0xEFAB646D8ED43960 (u64 ->).
-// Runtime template folder: dynamic.rs `Templates::new(world_cache)` -> `world_cache.with_extension("prop-models")`,
-// files `{model:08x}.svwc` (model = SvDynamicBody.model_hash, the low 32 bits of the key); a model the runtime has
-// tried once without a file stays a box for the session (models.insert(None)), so files are copied at plugin start,
-// before the first body is sent; world_dynamic sends model 0 (box) for a model whose file was not in place.
+// the runtime no longer reads these templates (no prop-models folder): it looks a body's model hash up in its own prop
+// caches (plugins\skate\cache\props.svpm, props-runtime.svpm) or reads the shape from GTA's memory. The templates here
+// still give the host its rails, budgets, collision view and mover static copies.
 
 #include "entity_bounds.hpp"
 #include "mover_core.hpp"  // 2026-12-10 (user): mover / fixed tiers by model name
@@ -58,13 +57,12 @@ struct Entry {  // one index.tsv row
     uint8_t cls = kObject;
     uint32_t tris_before = 0, tris = 0, rails = 0;
     float lo[3] = {}, hi[3] = {};
-    bool copied = false;
 };
 
 struct State {
     const vise_host_api_v1* host = nullptr;
     Cfg cfg;
-    std::wstring dir, rt_dir;
+    std::wstring dir;
     std::unordered_map<uint64_t, Entry> index;
     std::unordered_map<uint64_t, Model> models;     // loaded
     std::unordered_set<uint64_t> failed;            // listed but unreadable
@@ -74,9 +72,9 @@ struct State {
     std::unordered_map<uint64_t, std::string> names;     // 2026-12-09 dynobj: names.tsv (generator)
     std::vector<std::string> mover_pats, fixed_pats;     // 2026-12-10 (user): dyn_mover_patterns / dyn_fixed_patterns
     std::unordered_map<uint64_t, unsigned char> tiers;   // 2026-12-10 (user): tier per model key (cached)
-    // 2026-12-12 (user: performance; run3: vehicle template loads 17 ms avg, 38 ms max on the script thread): templates
-    // load on a worker. status() queues a model (kPending); begin_tick() takes the finished ones into `models` (script
-    // thread: `models` is never touched by the worker).
+    // templates load on a worker (on the script thread a vehicle template load took 17 ms avg, 38 ms max). status()
+    // queues a model (kPending); begin_tick() takes the finished ones into `models` (script thread: `models` is never
+    // touched by the worker).
     struct Loaded {
         uint64_t key = 0;
         bool ok = false;
@@ -89,10 +87,12 @@ struct State {
         std::deque<std::pair<uint64_t, Entry>> todo;
         std::vector<Loaded> done;
         bool started = false;
+        bool stop = false;  // shutdown: the thread ends after the load in hand
+        std::thread thread;
     };
-    Loader* loader = nullptr;  // never freed (its thread waits for work for the process's life)
+    Loader* loader = nullptr;  // made at the first load; stopped and joined at unload (shutdown)
     std::unordered_set<uint64_t> queued;  // script thread: asked, not taken in yet
-    uint32_t copied = 0, copy_failed = 0, collisions = 0, loads = 0, load_us_max = 0;
+    uint32_t loads = 0, load_us_max = 0;
     uint32_t scans = 0, scan_failed = 0, scan_seen = 0;
     LARGE_INTEGER freq{};
 };
@@ -150,17 +150,6 @@ std::wstring resolve(const std::wstring& bin, const std::string& p) {
     const bool absolute = (w.size() > 1 && w[1] == L':') || (w.size() > 1 && w[0] == L'\\' && w[1] == L'\\');
     return absolute ? w : bin + L"\\" + w;
 }
-// Rust Path::with_extension: replace the file name's extension (after its last '.', not a leading one).
-std::wstring with_extension(const std::wstring& path, const wchar_t* ext) {
-    const size_t slash = path.find_last_of(L"\\/");
-    const size_t name = slash == std::wstring::npos ? 0 : slash + 1;
-    const size_t dot = path.find_last_of(L'.');
-    const bool has = dot != std::wstring::npos && dot > name;
-    return (has ? path.substr(0, dot) : path) + L"." + ext;
-}
-bool file_info(const std::wstring& p, WIN32_FILE_ATTRIBUTE_DATA& d) {
-    return GetFileAttributesExW(p.c_str(), GetFileExInfoStandard, &d) && !(d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY);
-}
 std::wstring key_name(uint64_t key, const wchar_t* ext) {
     wchar_t b[64];
     std::swprintf(b, 64, L"%016llX.%s", static_cast<unsigned long long>(key), ext);
@@ -189,49 +178,6 @@ void read_index() {
         for (int k = 0; k < 3; ++k) e.lo[k] = std::strtof(c[8 + k].c_str(), nullptr), e.hi[k] = std::strtof(c[11 + k].c_str(), nullptr);
         s.index[key] = e;
     }
-}
-
-// Copies <key64>.svwc -> <rt_dir>\<low32>.svwc when missing or different (size / older). File I/O only.
-void copy_templates() {
-    State& s = S();
-    if (s.rt_dir.empty()) return;
-    CreateDirectoryW(s.rt_dir.c_str(), nullptr);
-    std::unordered_map<uint32_t, int> lows;
-    for (const auto& kv : s.index) ++lows[static_cast<uint32_t>(kv.first)];
-    uint32_t same = 0;
-    for (auto& kv : s.index) {
-        const uint32_t low = static_cast<uint32_t>(kv.first);
-        if (lows[low] > 1) {
-            ++s.collisions;
-            BLOGW("model %016llX (%s): low 32 bits %08x shared with another template; not copied (box)",
-                  static_cast<unsigned long long>(kv.first), kv.second.name.c_str(), low);
-            continue;
-        }
-        const std::wstring src = s.dir + L"\\" + key_name(kv.first, L"svwc");
-        wchar_t lowname[32];
-        std::swprintf(lowname, 32, L"%08x.svwc", low);
-        const std::wstring dst = s.rt_dir + L"\\" + lowname;
-        WIN32_FILE_ATTRIBUTE_DATA a{}, b{};
-        if (!file_info(src, a)) {
-            ++s.copy_failed;
-            continue;
-        }
-        if (file_info(dst, b) && a.nFileSizeLow == b.nFileSizeLow && a.nFileSizeHigh == b.nFileSizeHigh &&
-            CompareFileTime(&a.ftLastWriteTime, &b.ftLastWriteTime) <= 0) {
-            kv.second.copied = true;
-            ++same;
-            continue;
-        }
-        if (CopyFileW(src.c_str(), dst.c_str(), FALSE)) {
-            kv.second.copied = true;
-            ++s.copied;
-        } else {
-            ++s.copy_failed;
-            BLOGW("copy %s -> %s failed (error %lu)", narrow(src).c_str(), narrow(dst).c_str(), GetLastError());
-        }
-    }
-    BLOGI("runtime templates %s: %u copied, %u already current, %u failed, %u low-32 collisions skipped",
-          narrow(s.rt_dir).c_str(), s.copied, same, s.copy_failed, s.collisions);
 }
 
 bool read_file(const std::wstring& p, std::vector<char>& out) {
@@ -269,7 +215,7 @@ bool parse_svwc(const std::vector<char>& b, std::vector<float>& tris) {
             return static_cast<size_t>(h);
         }
     };
-    std::unordered_set<K9, H9> seen;  // 2026-12-12: was a std::set of vectors (an allocation per triangle)
+    std::unordered_set<K9, H9> seen;  // not a std::set of vectors: that allocates per triangle
     seen.reserve(records);
     for (uint32_t i = 0; i < records; ++i) {
         float v[9];
@@ -310,7 +256,6 @@ bool load_model(uint64_t key, const Entry& e, const std::wstring& dir, const LAR
     m.name = e.name;
     m.cls = e.cls;
     m.tris_before = e.tris_before;
-    m.copied = e.copied;
     for (int k = 0; k < 3; ++k) m.lo[k] = e.lo[k], m.hi[k] = e.hi[k];
     std::vector<char> b;
     if (!read_file(dir + L"\\" + key_name(key, L"svwc"), b)) return false;
@@ -337,7 +282,8 @@ void loader_main(State::Loader* L, std::wstring dir, LARGE_INTEGER freq) {
         std::pair<uint64_t, Entry> job;
         {
             std::unique_lock<std::mutex> lk(L->mu);
-            L->cv.wait(lk, [&] { return !L->todo.empty(); });
+            L->cv.wait(lk, [&] { return !L->todo.empty() || L->stop; });
+            if (L->stop) return;
             job = std::move(L->todo.front());
             L->todo.pop_front();
         }
@@ -369,10 +315,10 @@ void install(State::Loaded& r) {
     s.load_us_max = std::max(s.load_us_max, us);
     ++s.loads;
     BLOGI("model %016llX %s (%s): exact template, source cache\\bounds (fragment bound), %u -> %u triangles, %zu rails, "
-          "%zu view edges, bbox (%.2f %.2f %.2f) (%.2f %.2f %.2f), runtime file %s, loaded in %u us",
+          "%zu view edges, bbox (%.2f %.2f %.2f) (%.2f %.2f %.2f), loaded in %u us",
           static_cast<unsigned long long>(r.key), m.name.c_str(), m.cls == kVehicle ? "vehicle" : m.cls == kProp ? "prop" : "object",
           m.tris_before, m.n_tris, m.rails.size(), m.edges.size() / 6, m.lo[0], m.lo[1], m.lo[2], m.hi[0], m.hi[1], m.hi[2],
-          m.copied ? "in place" : "MISSING (box)", us);
+          us);
     s.models.emplace(r.key, std::move(m));
 }
 
@@ -460,11 +406,6 @@ void init(const vise_host_api_v1* host, const std::wstring& ini) {
     std::string bnd_dir = ini_str(ini, "bnd_dir", "");
     if (bnd_dir.find_first_not_of(" \t") == std::string::npos) bnd_dir = "plugins\\skate\\cache\\bounds";
     s.dir = resolve(bin, bnd_dir);
-    // the runtime's template folder, from the same keys plugin_entry hands sv_create
-    const std::wstring data_root = resolve(bin, ini_str(ini, "data_root", ""));
-    std::wstring cache = resolve(bin, ini_str(ini, "world_cache", ""));
-    if (cache.empty() && !data_root.empty()) cache = data_root + L"\\..\\gta6.svwc";
-    s.rt_dir = cache.empty() ? std::wstring() : with_extension(cache, L"prop-models");
 
     {  // 2026-12-09 dynobj: user-marked models + the generator's model names (both optional)
         std::ifstream mf(s.dir + L"\\marked.tsv");
@@ -482,13 +423,13 @@ void init(const vise_host_api_v1* host, const std::wstring& ini) {
         BLOGI("config dynobj: %zu models marked as solid (marked.tsv), %zu model names (names.tsv)", s.marked.size(),
               s.names.size());
     }
-    // 2026-12-10 (user): bridges and their barriers move by themselves: tracked live, never knocked; fences / posts
-    // never move: read once. Matched against the model name (index.tsv / names.tsv), case-insensitive substrings.
+    // bridges and their barriers move by themselves: tracked live, never pushed; fences / posts never move: read once.
+    // Matched against the model name (index.tsv / names.tsv), case-insensitive substrings.
     const std::string mp = ini_str(ini, "dyn_mover_patterns", "prefab_am_bridge_,_bascule,barrier_bridge,drawbridge");
     const std::string fp = ini_str(ini, "dyn_fixed_patterns", "fence,post,bollard,railing,wall_");
     s.mover_pats = mover::parse_patterns(mp);
     s.fixed_pats = mover::parse_patterns(fp);
-    BLOGI("config movers: mover models '%s' (re-read live, never knocked), fixed models '%s' (read once, never knocked)",
+    BLOGI("config movers: mover models '%s' (re-read live), fixed models '%s' (read once)",
           mp.c_str(), fp.c_str());
     if (!c.on) {
         BLOGI("config: OFF (ini bnd_on=0): cars / props stay boxes");
@@ -504,21 +445,31 @@ void init(const vise_host_api_v1* host, const std::wstring& ini) {
     uint32_t veh = 0, props = 0, objs = 0;
     for (const auto& kv : s.index) (kv.second.cls == kVehicle ? veh : kv.second.cls == kProp ? props : objs) += 1;
     BLOGI("config: templates %s: %zu in index.tsv (%u vehicles, %u props, %u other objects), %zu models in wanted.txt; "
-          "runtime template folder %s; %d exact triangles per send (nearest first, the rest boxes); props %s within "
+          "%d exact triangles per send (nearest first, the rest boxes); props %s within "
           "%.0f m every %d ms (max %d%s); rails %s for entities still %d ms (< %.2f m/s) within %.0f m; view %s",
-          narrow(s.dir).c_str(), s.index.size(), veh, props, objs, s.wanted.size(),
-          s.rt_dir.empty() ? "(none: data_root empty, layer mode)" : narrow(s.rt_dir).c_str(), c.tri_budget,
+          narrow(s.dir).c_str(), s.index.size(), veh, props, objs, s.wanted.size(), c.tri_budget,
           c.props ? "ON" : "off", c.props_radius, c.props_ms, c.props_max, c.objects_all ? ", every templated object" : "",
           c.rails ? "ON" : "off", c.still_ms, c.still_speed, c.rails_radius, c.view ? "on" : "off");
-    if (s.rt_dir.empty())
-        BLOGW("no runtime template folder (ini data_root and world_cache both empty): cars / props stay boxes");
     if (s.index.empty())
         BLOGW("no templates in %s: run  python -I code/tools/re/gen_skate_entity_bounds.py --vehicles  (game closed or "
-              "not; the plugin copies them at the next start)", narrow(s.dir).c_str());
-    copy_templates();
+              "not; read at the next start)", narrow(s.dir).c_str());
 }
 
 const Cfg& cfg() { return S().cfg; }
+
+void shutdown() {
+    State& s = S();
+    if (!s.loader) return;
+    {
+        std::lock_guard<std::mutex> lk(s.loader->mu);
+        s.loader->stop = true;
+    }
+    s.loader->cv.notify_one();
+    if (s.loader->thread.joinable()) s.loader->thread.join();
+    delete s.loader;
+    s.loader = nullptr;
+    s.queued.clear();
+}
 
 void begin_tick() {
     State& s = S();
@@ -542,14 +493,14 @@ bool listed(uint64_t key, uint8_t* cls) {
 Status status(uint64_t key) {
     State& s = S();
     if (!s.cfg.on) return kNone;
-    if (auto it = s.models.find(key); it != s.models.end()) return it->second.copied && !it->second.rejected ? kReady : kNone;
+    if (auto it = s.models.find(key); it != s.models.end()) return !it->second.rejected ? kReady : kNone;
     auto e = s.index.find(key);
     if (e == s.index.end() || s.failed.count(key)) return kNone;
-    // 2026-12-12: loaded on the worker; ready from a later tick
+    // loaded on the worker; ready from a later tick
     if (!s.queued.insert(key).second) return kPending;
     if (!s.loader) {
         s.loader = new State::Loader();
-        std::thread(loader_main, s.loader, s.dir, s.freq).detach();
+        s.loader->thread = std::thread(loader_main, s.loader, s.dir, s.freq);
     }
     {
         std::lock_guard<std::mutex> lk(s.loader->mu);
@@ -564,7 +515,7 @@ const std::wstring& dir() { return S().dir; }
 const Model* model(uint64_t key) {
     State& s = S();
     auto it = s.models.find(key);
-    return it != s.models.end() && it->second.copied && !it->second.rejected ? &it->second : nullptr;
+    return it != s.models.end() && !it->second.rejected ? &it->second : nullptr;
 }
 
 void note_missing(uint64_t key, uint32_t kind, const float lo[3], const float hi[3]) {
@@ -792,10 +743,10 @@ bool index_bbox(uint64_t key, float lo[3], float hi[3]) {
 
 void log_stats(const char* why) {
     const State& s = S();
-    BLOGI("stats (%s): %zu templates indexed, %zu loaded (%u loads, slowest %u us), %zu failed; %u copied this start, %u "
-          "collisions; %zu models in wanted.txt, %zu marked as solid; object scans %u (%u failed, %u objects seen)",
-          why, s.index.size(), s.models.size(), s.loads, s.load_us_max, s.failed.size(), s.copied, s.collisions,
-          s.wanted.size(), s.marked.size(), s.scans, s.scan_failed, s.scan_seen);
+    BLOGI("stats (%s): %zu templates indexed, %zu loaded (%u loads, slowest %u us), %zu failed; %zu models in "
+          "wanted.txt, %zu marked as solid; object scans %u (%u failed, %u objects seen)",
+          why, s.index.size(), s.models.size(), s.loads, s.load_us_max, s.failed.size(), s.wanted.size(),
+          s.marked.size(), s.scans, s.scan_failed, s.scan_seen);
 }
 
 }  // namespace ebounds

@@ -1,5 +1,9 @@
 // Modified by xdyujx for GTA VI (vise-skate), 2026-12-09: sv_set_host_world (host-world triangles, ABI stays 8), sv_add_velocity (velocity boost), sv_get_collision_shapes (debug view) and sv_set_world_collision (diagnostics). Apache-2.0, LICENSE / NOTICE.
 // Modified by xdyujx for GTA VI (vise-skate), 2026-12-11: SvNotePropEntityFn (optional export sv_note_prop_entity, live prop shapes); SvNotePropInstanceFn (sv_note_prop_instance, damaged fragments); SvStats / SvGetStatsFn (sv_get_stats, live stats); SvPropShapeVerdictFn (sv_prop_shape_verdict, bridge-static); SvInstalledHostGenerationFn (sv_installed_host_generation) and host material bit 30 (bridge-static handover).
+// Modified by xdyujx for GTA VI (vise-skate), 2026-12-14: SvGetStaticCopyFn (optional export sv_get_static_copy, bridge-static from the runtime's installed prop model).
+// Modified by xdyujx for GTA VI (vise-skate), 2026-12-14: ABI 10: SvCreateInfo.prop_cache_dir_utf8 (prop model caches); SvPropShapeVerdictFn removed; dynamic bodies' shapes come from the prop caches, not a template folder.
+// Modified by xdyujx for GTA VI (vise-skate), 2026-12-14: SvPropTrianglesFn (optional export sv_prop_triangles: the prop caches' triangle count of a model, for the plugin's budgets).
+// Modified by xdyujx for GTA VI (vise-skate), 2026-12-14: ABI 11: SvCreateInfo.game_dir_utf8 (the game folder the prop bake reads).
 #pragma once
 #include <cstdint>
 #include <cstddef>
@@ -8,7 +12,7 @@
 // (`abi_layout_matches_header` in Rust, static_asserts here).
 // Modified 2026-12-08 for the GTA VI port (gta6-port branch): the optional
 // sv_set_host_world export (SvHostTri), next to sv_set_physics_level.
-#define SKATEV_ABI_VERSION 8u
+#define SKATEV_ABI_VERSION 11u
 
 enum SvStatus : std::uint32_t {
     SV_STATUS_LOADING = 0,
@@ -39,6 +43,9 @@ struct SvCreateInfo {
     std::uint32_t presentation_flags; // bit 0: only Skate's board; GTA renders the player ped
                                       // bit 1: Hall of Meat; bit 2: every HoM metric panel
                                       // bit 3: goofy profile stance (clear: regular)
+    const char* prop_cache_dir_utf8;  // prop model caches (plugins\skate\cache: props.svpm, props-runtime.svpm); null: none
+    const char* game_dir_utf8;        // ABI 11: the game folder (game_scarlett_master.exe + archives) the runtime's prop
+                                      // bake reads; null: not known (no prop bake)
 };
 
 // One shaded presentation triangle, GTA space: flat colour, a smooth
@@ -186,7 +193,9 @@ using SvGetCharacterTextureFn = std::uint32_t(__cdecl*)(const void*, std::uint32
 static_assert(sizeof(SvVec3) == 12);
 static_assert(sizeof(SvQuat) == 16);
 static_assert(offsetof(SvCreateInfo, reserved) == 8 && sizeof(SvCreateInfo::reserved) == 32);
-static_assert(sizeof(SvCreateInfo) == 72);
+static_assert(sizeof(SvCreateInfo) == 88);
+static_assert(offsetof(SvCreateInfo, prop_cache_dir_utf8) == 72);
+static_assert(offsetof(SvCreateInfo, game_dir_utf8) == 80);
 static_assert(offsetof(SvCreateInfo, skater_triangle_budget) == 64);
 static_assert(sizeof(SvColorTri) == 84);
 static_assert(offsetof(SvColorTri, uv) == 52);
@@ -269,7 +278,7 @@ struct SvLifecycleState {
     float last_prepare_ms;
     float last_activate_ms;
     SvVec3 collision_center;        // installed working set, GTA space
-    std::uint32_t loading;          // 2026-12-13: physics held until collision around the skater installs (far teleport)
+    std::uint32_t loading;          // physics held until collision around the skater installs (far teleport)
 };
 
 using SvLifecycleTrackFn = std::uint32_t(__cdecl*)(void*, const SvLifecycleTrack*);
@@ -357,7 +366,7 @@ static_assert(offsetof(SvHostTri, c) == 24);
 static_assert(offsetof(SvHostTri, material) == 36);
 using SvSetHostWorldFn = std::uint32_t(__cdecl*)(void*, const SvHostTri*, std::uint32_t, SvVec3, std::uint32_t);
 
-// 2026-12-13 rail layer (optional export sv_set_host_rails): the host's emitted rails as their own set, apart from
+// Rail layer (optional export sv_set_host_rails): the host's emitted rails as their own set, apart from
 // the static triangles. strips: the rail strip triangles (GTA space, material low byte); vols: the clearance volumes
 // (inside = every plane gives nx*x + ny*y + nz*z + d <= 0; lo/hi its box; rail: the host's rail index, groups the
 // volumes of one rail). The runtime cuts the host's static triangles (never GTA's live ones) out of the volumes and
@@ -729,9 +738,10 @@ static_assert(offsetof(SvAudioStatus, message_utf8) == 24);
 
 // ---- world-stability (ABI 8) ----
 // Exact owned model bounds for moving props.
-// Templates sit beside WorldCache in <stem>.prop-models/<model hash>.svwc.
-// Axes are GTA local-to-world columns and retain entity scale. fallback.tag
-// identifies the entity; flag 1 permits a box only if no template is available.
+// The runtime looks model_hash up in its prop caches (the bake props.svpm, then its own props-runtime.svpm), then
+// reads the shape live from GTA (sv_note_prop_entity). A baked model is read from the bake when first met: until it is
+// (a few ms), the body is its fallback box when flag 1 allows it. Axes are GTA local-to-world columns and retain entity scale. fallback.tag
+// identifies the entity; flag 1 permits a box only if no shape is available.
 struct SvDynamicBody {
     std::uint32_t size;
     std::uint32_t model_hash;
@@ -744,13 +754,21 @@ struct SvDynamicBody {
     // ---- grab line ----
     SvVec3 grab_point;       // vehicle bumper_r bone, GTA world (valid iff grab_flags & 1)
     std::uint32_t grab_flags;
+    // ---- GTA's own physics state ----
+    float mass_kg;                // GTA mass, kg (<= 0 or not finite: kinematic in the solve)
+    std::uint32_t body_flags;     // SV_BODY_*
 };
-static_assert(sizeof(SvDynamicBody) == 144);
+constexpr std::uint32_t SV_BODY_HELD = 1;      // GTA holds it in place: immovable in the solve
+constexpr std::uint32_t SV_BODY_NO_REPLY = 2;  // mission entity or mover: not carried in the solve; its impulses come
+                                               // flagged (SvDynamicImpulse::body_flags), never to be applied
+static_assert(sizeof(SvDynamicBody) == 152);
+static_assert(offsetof(SvDynamicBody, mass_kg) == 144);
+static_assert(offsetof(SvDynamicBody, body_flags) == 148);
 using SvSetDynamicBodiesFn = std::uint32_t(__cdecl*)(void*, const SvDynamicBody*, std::uint32_t);
 // 2026-12-11 live prop shapes (optional export sv_note_prop_entity): the CObject entity of a prop / mover whose model
 // (low 32 bits of the key) has a body, at its native position; the runtime reads the model's bound from memory once.
-// Returns 0 off (stop calling), 1 retry with another object of the model, 2 settled (no memory shape used),
-// 0x80000000 | triangles: live_prop_shapes=on uses the memory shape (send the body with its model key).
+// Returns 0 off (stop calling), 1 retry with another object of the model, 2 settled (no memory shape),
+// 0x80000000 | triangles: the memory shape is read (send the body with its model key).
 using SvNotePropEntityFn = std::uint32_t(__cdecl*)(void*, std::uint32_t model_hash, std::uint64_t entity, float x,
                                                    float y, float z);
 // 2026-12-11 (optional export sv_note_prop_instance): one object of a model whose memory shape is in use. Returns 0
@@ -758,13 +776,22 @@ using SvNotePropEntityFn = std::uint32_t(__cdecl*)(void*, std::uint32_t model_ha
 // broken | model's children << 16 | 0x80000000 when the object holds its own bound.
 using SvNotePropInstanceFn = std::uint32_t(__cdecl*)(void*, std::uint32_t model_hash, std::uint64_t entity, float x,
                                                      float y, float z, std::uint32_t* parts);
-// 2026-12-11 (optional export sv_prop_shape_verdict): a model's memory shape vs its file template: 0 not compared
-// yet, 1 matched, 2 differ, 3 memory only, 4 memory read failed.
-using SvPropShapeVerdictFn = std::uint32_t(__cdecl*)(const void*, std::uint32_t model_hash);
 // 2026-12-11 bridge-static (optional export sv_installed_host_generation): the sv_set_host_world generation the
 // installed area was built from (0: none yet, or GTA's own level). Host material bit 30 marks a still mover's static
 // copy (rebuilt at once, at any distance, also with live_static_bounds=on).
 using SvInstalledHostGenerationFn = std::uint32_t(__cdecl*)(const void*);
+// Bridge-static (optional export sv_get_static_copy): sv_get_static_copy(rt, tag, out, cap) gives a still
+// mover's static copy, built by the runtime from the model it installed for the body tagged `tag`
+// (SvDynamicBody::fallback.tag) posed at that body's last sent pose: GTA space, material = materials.dat index. Writes
+// at most `cap` triangles to `out` (null with cap 0 asks the count) and returns the copy's triangle count; 0 when the
+// body was not in the latest sv_set_dynamic_bodies call or has no installed model (box fallback: no copy).
+using SvGetStaticCopyFn = std::uint32_t(__cdecl*)(const void*, std::uint32_t tag, SvHostTri* out, std::uint32_t cap);
+// Prop triangle counts (optional export sv_prop_triangles): sv_prop_triangles(rt, model_hash) is the number of triangles
+// the runtime installs for the model from its prop caches (the bake props.svpm, then props-runtime.svpm as loaded): the
+// mesh triangles and each primitive's probe triangles (32 a sphere, 40 a capsule, 12 a box), read from the cache index
+// before the model itself is read. 0: the caches have no usable record of it (a GTA memory read's count is
+// sv_note_prop_entity's). A short lock, no IO: callable per body per tick.
+using SvPropTrianglesFn = std::uint32_t(__cdecl*)(const void*, std::uint32_t model_hash);
 
 // Contact exchange: impulse the board/skater applied to a host entity in one
 // Skate solve. GTA world space, newton-seconds. mass_kg is the mass the solve
@@ -776,7 +803,7 @@ struct SvDynamicImpulse {
     SvVec3 point;
     SvVec3 impulse;
     float mass_kg;
-    std::uint32_t reserved;
+    std::uint32_t body_flags;  // the struck body's SV_BODY_NO_REPLY: a record of what struck the rider, never applied
     // v2: angular velocity change (GTA world, rad/s) the impulse gives the
     // rigid body the solve used (a ped: its posed ragdoll compound, about its
     // centre of mass). Zero for other bodies. v1 records end before it.
@@ -784,6 +811,7 @@ struct SvDynamicImpulse {
     std::uint32_t reserved2;
 };
 static_assert(sizeof(SvDynamicImpulse) == 64);
+static_assert(offsetof(SvDynamicImpulse, body_flags) == 44);
 static_assert(offsetof(SvDynamicImpulse, angular_velocity_change) == 48);
 using SvGetDynamicImpulsesFn = std::uint32_t(__cdecl*)(void*, SvDynamicImpulse*, std::uint32_t);
 // ---- end world-stability ----

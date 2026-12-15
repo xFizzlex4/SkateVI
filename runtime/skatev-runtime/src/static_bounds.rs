@@ -1,5 +1,7 @@
 // Written by xdyujx for GTA VI (vise-skate), 2026-12-11: GTA VI 1.0.2.1 StaticBounds store reader + shadow comparison (Apache-2.0, see NOTICE).
 // Modified by xdyujx for GTA VI (vise-skate), 2026-12-11: decode_bound with the prop rule set (every child, type 13 = 8-corner box) for prop_shapes.rs.
+// Modified by xdyujx for GTA VI (vise-skate), 2026-12-14: decode_prop (a prop's primitives kept as Skate primitives, not tessellated; the static map's decode unchanged).
+// Modified by xdyujx for GTA VI (vise-skate), 2026-12-14 (task 10): the bound decode moved to `svwc::zbn` (shared with the Setup bake); the prop decode gives every part its material.
 // Modified by xdyujx for GTA VI (vise-skate), 2026-12-11: host_sig mover bucket (still movers rebuild at once, not distance-gated; bridge-static).
 //! The static map collision GTA VI has streamed in, read from its own
 //! "StaticBounds" streaming module (`.zbn` resources; research:
@@ -10,402 +12,25 @@
 //!   "StaticBounds" at `+0x18`, slot array `+0x38` (8-byte entries), entry size `+0x40`, capacity `+0x44`, count `+0x48`;
 //! - a non-null slot is the resource root; map pieces are composites in world coordinates.
 //!
-//! The decode is the world-cache generator's (`tools/vise-skate-gen/src/worldcache.rs` `walk`: flag rule, primitive
-//! tessellation), reading through [`Mem`]: live = `ReadProcessMemory` on this process (a freed page fails the read
+//! The decode is `svwc::zbn` (the world-cache generator's walk: flag rule, primitive tessellation; shared with the
+//! Setup prop bake), reading through [`Mem`]: live = `ReadProcessMemory` on this process (a freed page fails the read
 //! instead of faulting), tests = an extracted `.zbn` virtual block. Every vtable is checked against image + RVA and
 //! the root is re-read after its decode (stale = dropped). Every RVA / offset is this build's only.
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+pub use svwc::zbn::{decode_prop, decode_prop_checked, decode_root, FileMem, Mem, PropDecode, Stats, Tri3, V3};
+use svwc::zbn::{rd, u16_at, u32_at, u64_at, vec3_at, IMAGE_SIZE, T_COMPOSITE, VT_BOUND};
 
-const IMAGE_SIZE: u32 = 0x0B06_D000;
 const IMAGE_STAMP: u32 = 0x6AF7_83D4;
 const MODULE_TABLE: u64 = 0x764_AA10;
 const TYPE_ZBN: u64 = 6;
 const VT_MODULE: u64 = 0x61C_F5A0;
-/// Bound vtable RVAs by GTA VI bound type (others: any vtable inside the image).
-const VT_BOUND: [(u8, u64); 7] = [(0, 0x667_B950), (1, 0x667_B290), (3, 0x667_B090), (4, 0x667_B510), (5, 0x667_B160), (6, 0x667_B360), (13, 0x667_BAA0)];
-
-const T_COMPOSITE: u8 = 6;
-const T_BVH: u8 = 5;
-const T_GEOM: u8 = 4;
-const T_BOX: u8 = 3;
-const T_HEX8: u8 = 13;
-const ROUND: [u8; 6] = [0, 1, 2, 9, 13, 14];
-const P_TRI: u8 = 0;
-const P_SPHERE: u8 = 1;
-const P_CAPSULE: u8 = 2;
-const P_BOX: u8 = 3;
-const P_CYLINDER: u8 = 4;
-const PED: u64 = 1 << 9;
-const FOLIAGE: u64 = 1 << 19;
-const STAIRS: u64 = 1 << 30;
-const MAX_DEPTH: u8 = 4;
-const MAX_VERTS: usize = 1 << 20;
-const MAX_POLYS: usize = 1 << 21;
-
-pub type V3 = [f64; 3];
-pub type Tri3 = [[f32; 3]; 3];
-type Mat = Option<[V3; 4]>;
-
-/// Memory a bound tree is read from.
-pub trait Mem {
-    fn read(&self, addr: u64, out: &mut [u8]) -> bool;
-}
 
 /// This process's memory (ReadProcessMemory).
 pub struct Live;
 impl Mem for Live {
     fn read(&self, addr: u64, out: &mut [u8]) -> bool {
         crate::live::read_mem(addr as usize, out)
-    }
-}
-
-/// A decoded `.zbn` virtual block, mapped at `base` (0x50000000 in the files).
-pub struct FileMem {
-    pub base: u64,
-    pub bytes: Vec<u8>,
-}
-impl Mem for FileMem {
-    fn read(&self, addr: u64, out: &mut [u8]) -> bool {
-        let Some(o) = addr.checked_sub(self.base) else { return false };
-        match self.bytes.get(o as usize..o as usize + out.len()) {
-            Some(s) => {
-                out.copy_from_slice(s);
-                true
-            }
-            None => false,
-        }
-    }
-}
-
-#[derive(Debug)]
-struct Bad;
-type R<T> = Result<T, Bad>;
-
-fn rd(m: &impl Mem, a: u64, n: usize) -> R<Vec<u8>> {
-    let mut b = vec![0u8; n];
-    if m.read(a, &mut b) { Ok(b) } else { Err(Bad) }
-}
-fn u16_at(b: &[u8], o: usize) -> u16 {
-    u16::from_le_bytes([b[o], b[o + 1]])
-}
-fn u32_at(b: &[u8], o: usize) -> u32 {
-    u32::from_le_bytes(b[o..o + 4].try_into().unwrap())
-}
-fn u64_at(b: &[u8], o: usize) -> u64 {
-    u64::from_le_bytes(b[o..o + 8].try_into().unwrap())
-}
-fn f32_at(b: &[u8], o: usize) -> f64 {
-    f32::from_le_bytes(b[o..o + 4].try_into().unwrap()) as f64
-}
-fn vec3_at(b: &[u8], o: usize) -> V3 {
-    [f32_at(b, o), f32_at(b, o + 4), f32_at(b, o + 8)]
-}
-
-// ---- geometry helpers (the generator's zbn.rs, same evaluation order) ----
-fn sub(a: V3, b: V3) -> V3 {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-fn add(a: V3, b: V3) -> V3 {
-    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
-}
-fn mulv(a: V3, s: f64) -> V3 {
-    [a[0] * s, a[1] * s, a[2] * s]
-}
-fn cross(a: V3, b: V3) -> V3 {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
-}
-fn dot(a: V3, b: V3) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-fn norm(a: V3) -> V3 {
-    let l = dot(a, a).sqrt();
-    if l > 1e-12 { [a[0] / l, a[1] / l, a[2] / l] } else { [0.0, 0.0, 1.0] }
-}
-fn xf(m: &Mat, p: V3) -> V3 {
-    match m {
-        None => p,
-        Some(m) => [
-            m[0][0] * p[0] + m[1][0] * p[1] + m[2][0] * p[2] + m[3][0],
-            m[0][1] * p[0] + m[1][1] * p[1] + m[2][1] * p[2] + m[3][1],
-            m[0][2] * p[0] + m[1][2] * p[1] + m[2][2] * p[2] + m[3][2],
-        ],
-    }
-}
-fn mul(a: &Mat, b: &Mat) -> Mat {
-    let Some(am) = a else { return *b };
-    let Some(bm) = b else { return *a };
-    let mut cols = [[0.0; 3]; 4];
-    for i in 0..3 {
-        let c = xf(a, bm[i]);
-        cols[i] = [c[0] - am[3][0], c[1] - am[3][1], c[2] - am[3][2]];
-    }
-    cols[3] = xf(a, bm[3]);
-    Some(cols)
-}
-fn out_tri(tris: &mut Vec<[V3; 3]>, t: [V3; 3], mid: V3) {
-    let n = cross(sub(t[1], t[0]), sub(t[2], t[0]));
-    let m = mulv(add(add(t[0], t[1]), t[2]), 1.0 / 3.0);
-    tris.push(if dot(n, sub(m, mid)) >= 0.0 { t } else { [t[0], t[2], t[1]] });
-}
-/// A 6-gon prism p0 -> p1 of radius r (the generator's prism_tris).
-fn prism_tris(p0: V3, p1: V3, r: f64, tris: &mut Vec<[V3; 3]>) {
-    const SIDES: usize = 6;
-    let mut ax = sub(p1, p0);
-    if dot(ax, ax).sqrt() < 1e-6 {
-        ax = [0.0, 0.0, 1.0];
-    }
-    let w = norm(ax);
-    let u = norm(cross(w, if w[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] }));
-    let v = cross(w, u);
-    let ring: Vec<V3> = (0..SIDES)
-        .map(|i| {
-            let a = 2.0 * std::f64::consts::PI * (i as f64) / (SIDES as f64);
-            add(mulv(u, a.cos() * r), mulv(v, a.sin() * r))
-        })
-        .collect();
-    let a: Vec<V3> = ring.iter().map(|&q| add(p0, q)).collect();
-    let b: Vec<V3> = ring.iter().map(|&q| add(p1, q)).collect();
-    let mid = mulv(add(p0, p1), 0.5);
-    for i in 0..SIDES {
-        let j = (i + 1) % SIDES;
-        out_tri(tris, [a[i], a[j], b[j]], mid);
-        out_tri(tris, [a[i], b[j], b[i]], mid);
-    }
-    for i in 1..SIDES - 1 {
-        out_tri(tris, [a[0], a[i], a[i + 1]], mid);
-        out_tri(tris, [b[0], b[i], b[i + 1]], mid);
-    }
-}
-/// 12 triangles of a box given by four mutually non-adjacent corners.
-fn box_tris(v: [V3; 4], tris: &mut Vec<[V3; 3]>) {
-    let c = mulv(add(add(v[0], v[1]), add(v[2], v[3])), 0.25);
-    let r = v.map(|x| sub(mulv(c, 2.0), x));
-    for i in 0..4 {
-        for j in i + 1..4 {
-            let ks: Vec<usize> = (0..4).filter(|&k| k != i && k != j).collect();
-            let q = [v[i], r[ks[0]], v[j], r[ks[1]]];
-            out_tri(tris, [q[0], q[1], q[2]], c);
-            out_tri(tris, [q[0], q[2], q[3]], c);
-        }
-    }
-}
-
-fn keep_child(tf: u64, inc: u64) -> bool {
-    (tf == 0 && inc == 0) || (inc & PED != 0 && tf & FOLIAGE == 0 && tf & STAIRS == 0)
-}
-
-/// Counts of one decode / walk.
-#[derive(Default, Debug, Clone)]
-pub struct Stats {
-    pub child_kept: usize,
-    pub child_dropped: usize,
-    pub tris: usize,
-    pub primitives: usize,
-    pub bad_index: usize,
-    pub unknown_type: usize,
-    pub bad_vtable: usize,
-    /// The innermost bound a failed decode stopped at (type, vtable, depth).
-    pub fail: String,
-}
-
-/// Image base for vtable checks (None: a file, vtables are 0), and the rule set: the static map's (flag rule, type 13
-/// as the world cache's prism) or a prop's (`props`: every child, type 13 = 8-corner box, as the entity-bounds
-/// generator reads `.zft` fragments).
-#[derive(Clone, Copy)]
-struct Vt(Option<u64>, bool);
-impl Vt {
-    fn ok(&self, vt: u64, ty: u8) -> bool {
-        let Some(img) = self.0 else { return true };
-        match VT_BOUND.iter().find(|(t, _)| *t == ty) {
-            Some((_, rva)) => vt == img + rva,
-            None => vt > img && vt < img + IMAGE_SIZE as u64,
-        }
-    }
-}
-
-/// `walk_in`, noting where a failed decode stopped (the innermost bound) in `st.fail`.
-fn walk(m: &impl Mem, vt: Vt, o: u64, mat: &Mat, flags: (u64, u64), depth: u8, out: &mut Vec<[V3; 3]>, st: &mut Stats) -> R<()> {
-    let r = walk_in(m, vt, o, mat, flags, depth, out, st);
-    if r.is_err() && st.fail.is_empty() {
-        let mut h = [0u8; 0x128];
-        st.fail = if m.read(o, &mut h) || m.read(o, &mut h[..0x18]) {
-            let v = u64_at(&h, 0);
-            let vts = vt.0.map_or(format!("{v:#x}"), |i| format!("rva {:#x}", v.wrapping_sub(i)));
-            let size = match h[0x10] {
-                T_COMPOSITE => format!("{} children", u16_at(&h, 0x9A)),
-                T_BVH | T_GEOM => format!("{} verts, {} polys", u32_at(&h, 0xD0), u32_at(&h, 0xD4)),
-                _ => String::new(),
-            };
-            format!("bound type {} vtable {vts} at depth {depth} {size}", h[0x10])
-        } else {
-            format!("bound {o:#x} unreadable at depth {depth}")
-        };
-    }
-    r
-}
-
-/// The generator's walk: world triangles of the kept children of the bound at `o`.
-fn walk_in(m: &impl Mem, vt: Vt, o: u64, mat: &Mat, flags: (u64, u64), depth: u8, out: &mut Vec<[V3; 3]>, st: &mut Stats) -> R<()> {
-    let mut h = rd(m, o, 0x60)?;
-    let t = h[0x10];
-    match t {
-        T_COMPOSITE => h = rd(m, o, 0xA0)?,
-        T_BVH | T_GEOM => h = rd(m, o, 0x128)?,
-        _ => {}
-    }
-    if !vt.ok(u64_at(&h, 0), t) {
-        st.bad_vtable += 1;
-        return Err(Bad);
-    }
-    if t == T_COMPOSITE {
-        if depth >= MAX_DEPTH {
-            return Err(Bad);
-        }
-        let (arr, mats, fl) = (u64_at(&h, 0x70), u64_at(&h, 0x78), u64_at(&h, 0x88));
-        let n = u16_at(&h, 0x9A) as usize;
-        if n == 0 {
-            return Ok(());
-        }
-        if arr == 0 {
-            return Err(Bad);
-        }
-        let kids = rd(m, arr, 8 * n)?;
-        let mats = if mats != 0 { Some(rd(m, mats, 0x40 * n)?) } else { None };
-        let fl = if fl != 0 { Some(rd(m, fl, 16 * n)?) } else { None };
-        for i in 0..n {
-            let c = u64_at(&kids, 8 * i);
-            if c == 0 {
-                continue;
-            }
-            let mut cm: Mat = None;
-            if let Some(mb) = &mats {
-                let v: Vec<f64> = (0..16).map(|k| f32_at(mb, 0x40 * i + 4 * k)).collect();
-                let mm = [[v[0], v[1], v[2]], [v[4], v[5], v[6]], [v[8], v[9], v[10]], [v[12], v[13], v[14]]];
-                if !(0..4).all(|a| (0..3).all(|k| (mm[a][k] - if a == k { 1.0 } else { 0.0 }).abs() < 1e-7)) {
-                    cm = Some(mm);
-                }
-            }
-            let f = fl.as_ref().map_or((0, 0), |b| (u64_at(b, 16 * i), u64_at(b, 16 * i + 8)));
-            walk(m, vt, c, &mul(mat, &cm), f, depth + 1, out, st)?;
-        }
-        return Ok(());
-    }
-    let keep = vt.1 || keep_child(flags.0, flags.1);
-    if !keep {
-        st.child_dropped += 1;
-        return Ok(());
-    }
-    if t == T_BVH || t == T_GEOM {
-        st.child_kept += 1;
-        let (nv, np) = (u32_at(&h, 0xD0) as usize, u32_at(&h, 0xD4) as usize);
-        if nv > MAX_VERTS || np > MAX_POLYS {
-            return Err(Bad);
-        }
-        let (uq, ctr) = (vec3_at(&h, 0x90), vec3_at(&h, 0xA0));
-        let (vp, pp) = (u64_at(&h, 0xB0), u64_at(&h, 0x88));
-        if (vp == 0 && nv > 0) || (pp == 0 && np > 0) {
-            return Err(Bad);
-        }
-        let vb = rd(m, vp, 6 * nv)?;
-        let vv: Vec<V3> = (0..nv)
-            .map(|i| {
-                let s = |k: usize| u16_at(&vb, 6 * i + 2 * k) as i16 as f64;
-                xf(mat, [s(0) * uq[0] + ctr[0], s(1) * uq[1] + ctr[1], s(2) * uq[2] + ctr[2]])
-            })
-            .collect();
-        let pb = rd(m, pp, 16 * np)?;
-        for k in 0..np {
-            let q = 16 * k;
-            let w = |x: usize| u16_at(&pb, q + 2 * x) as usize;
-            let typ = pb[q + 3];
-            if typ == P_TRI {
-                let (i0, i1, i2) = (w(2) & 0x7FFF, w(3) & 0x7FFF, w(4) & 0x7FFF);
-                if i0 >= nv || i1 >= nv || i2 >= nv {
-                    st.bad_index += 1;
-                    continue;
-                }
-                out.push([vv[i0], vv[i1], vv[i2]]);
-                st.tris += 1;
-            } else if typ == P_CAPSULE || typ == P_CYLINDER {
-                let (e0, e1, r) = (w(0), w(4), f32_at(&pb, q + 4));
-                if e0 < nv && e1 < nv && 0.0 < r && r < 50.0 {
-                    prism_tris(vv[e0], vv[e1], r, out);
-                    st.primitives += 1;
-                }
-            } else if typ == P_BOX {
-                let vs = [w(2), w(3), w(4), w(5)];
-                if vs.iter().all(|&x| x < nv) {
-                    box_tris(vs.map(|x| vv[x]), out);
-                    st.primitives += 1;
-                }
-            } else if typ == P_SPHERE {
-                let (e0, r) = (w(0), f32_at(&pb, q + 4));
-                if e0 < nv && 0.0 < r && r < 50.0 {
-                    let c = vv[e0];
-                    prism_tris([c[0], c[1], c[2] - r * 0.7], [c[0], c[1], c[2] + r * 0.7], r, out);
-                    st.primitives += 1;
-                }
-            }
-        }
-        return Ok(());
-    }
-    let (mn, mx) = (vec3_at(&h, 0x30), vec3_at(&h, 0x20));
-    if t == T_BOX {
-        let loc = [[mn[0], mn[1], mn[2]], [mx[0], mx[1], mn[2]], [mx[0], mn[1], mx[2]], [mn[0], mx[1], mx[2]]];
-        box_tris(loc.map(|p| xf(mat, p)), out);
-        st.primitives += 1;
-    } else if t == T_HEX8 && vt.1 {
-        // 8 corners (vec4, w = flags) inline at +0x70 (world/notes/2026-12-08-zbn-bounds-format.md, corrected 2026-12-10)
-        let c = rd(m, o + 0x70, 0x80)?;
-        hex8_tris((0..8).map(|i| xf(mat, vec3_at(&c, 16 * i))).collect::<Vec<V3>>().try_into().unwrap(), out);
-        st.primitives += 1;
-    } else if ROUND.contains(&t) {
-        let (cx, cy, cz) = ((mn[0] + mx[0]) * 0.5, (mn[1] + mx[1]) * 0.5, (mn[2] + mx[2]) * 0.5);
-        let (r, hy) = ((mx[0] - mn[0]) * 0.5, (mx[1] - mn[1]) * 0.5);
-        let h = if t == 1 { if hy - r > 0.0 { hy - r } else { 0.0 } } else { hy * if t == 0 { 0.7 } else { 1.0 } };
-        prism_tris(xf(mat, [cx, cy - h, cz]), xf(mat, [cx, cy + h, cz]), r, out);
-        st.primitives += 1;
-    } else {
-        st.unknown_type += 1;
-    }
-    Ok(())
-}
-
-/// Decodes one bound tree (a `.zbn` root) into world triangles; Err when any read or vtable fails.
-pub fn decode_root(m: &impl Mem, image: Option<u64>, root: u64, st: &mut Stats) -> Result<Vec<[V3; 3]>, ()> {
-    decode_bound(m, image, root, false, st)
-}
-
-/// `decode_root` with the rule set chosen: `props` = every child kept, type 13 an 8-corner box (a prop's archetype
-/// bound, model space); else the static map's (flag rule, type 13 prism).
-pub fn decode_bound(m: &impl Mem, image: Option<u64>, root: u64, props: bool, st: &mut Stats) -> Result<Vec<[V3; 3]>, ()> {
-    let mut out = Vec::new();
-    walk(m, Vt(image, props), root, &None, (0, 0), 0, &mut out, st).map_err(|_| ())?;
-    Ok(out)
-}
-
-/// The 12 triangles of a type 13 box: top (+y) and bottom (-y) faces of 4 corners each, each ring ordered by angle
-/// around its centre in local x / z (the faces are not the same size, so `box_tris`' mirror rule does not hold).
-fn hex8_tris(p: [V3; 8], out: &mut Vec<[V3; 3]>) {
-    let c = mulv(p.iter().fold([0.0; 3], |a, &q| add(a, q)), 0.125);
-    let mut idx: Vec<usize> = (0..8).collect();
-    idx.sort_by(|&a, &b| p[a][1].total_cmp(&p[b][1]));
-    let ring = |ids: &[usize]| {
-        let m = mulv(ids.iter().fold([0.0; 3], |a, &i| add(a, p[i])), 0.25);
-        let mut r = ids.to_vec();
-        r.sort_by(|&a, &b| (p[a][2] - m[2]).atan2(p[a][0] - m[0]).total_cmp(&(p[b][2] - m[2]).atan2(p[b][0] - m[0])));
-        r
-    };
-    let (lo, hi) = (ring(&idx[..4]), ring(&idx[4..]));
-    for i in 0..4 {
-        let j = (i + 1) % 4;
-        out_tri(out, [p[lo[i]], p[lo[j]], p[hi[j]]], c);
-        out_tri(out, [p[lo[i]], p[hi[j]], p[hi[i]]], c);
-    }
-    for r in [&lo, &hi] {
-        out_tri(out, [p[r[0]], p[r[1]], p[r[2]]], c);
-        out_tri(out, [p[r[0]], p[r[2]], p[r[3]]], c);
     }
 }
 
@@ -734,10 +359,8 @@ pub struct Merge {
 /// where live has no floor. Tile walls and tile floor that live already covers are dropped. Per 2 m point rather than
 /// per cell: a single missing piece then costs only its own footprint in tiles, and duplicate floor stays rare.
 pub fn merge(live: &[Tri3], fail_boxes: &[[f32; 4]], host: &crate::world::HostWorld, c: [f32; 2], half: f32) -> (Vec<svwc::Tri>, Merge) {
-    // 2026-12-12 (run3, the ss_24 park under an overpass): every live floor level per lattice point, not only the top
-    // one. A tile floor goes only where live has a floor at its own height (MERGE_DZ); before, a ceiling / roof above
-    // (any height) dropped the tile floor, and a hole in the live floor under it became a hole in the area (fell
-    // through at (-989, 156) where the tile had floor).
+    // Every live floor level per lattice point, not only the top one: a tile floor goes only where live has a floor at
+    // its own height (MERGE_DZ), so a ceiling or roof above does not drop the tile floor over a hole in the live floor.
     let levels = floor_levels(live.iter().copied(), c, half);
     let has = |k: usize| !levels[k][0].is_nan();
     let near = |k: usize, z: f32| levels[k].iter().any(|l| (l - z).abs() <= MERGE_DZ);
@@ -773,8 +396,8 @@ pub fn merge(live: &[Tri3], fail_boxes: &[[f32; 4]], host: &crate::world::HostWo
             let mut hole = false;
             let floor = floor_points(&t.v, c, half, |k, z| hole |= !near(k, z));
             match point_at(centroid(&t.v), c, half) {
-                // compare at the lattice point itself: the tile's plane height there, not its centroid's (2026-12-12
-                // audit: up to 1.4 m away, so on banks / bowl walls small tile copies of live floor were kept)
+                // compare at the lattice point itself: the tile's plane height there, not its centroid's (up to 1.4 m
+                // away: on banks and bowl walls small tile copies of live floor would be kept)
                 Some(k) => floor && (hole || !near(k, plane_z(&t.v, point(k)))),
                 None => true, // beyond the lattice: the area's outer edge, keep
             }
@@ -814,10 +437,10 @@ fn tri_hash(t: &svwc::Tri) -> u64 {
 
 /// Non-tile host changes (rails, props, ramps) count only this close (XY) to the skater. The host's rails (60 m
 /// range) and entity rails are windows that follow the skater, so riding inside one park swapped a few rails at their
-/// edges every few seconds: 120 asked park rebuilds in the 2026-12-11 build-b ride, none of them near the skater.
+/// edges every few seconds: 120 asked park rebuilds in one park ride, none of them near the skater.
 /// Tiles are not gated: tile floor where live has none is asked as soon as it is pushed (ahead of the skater); the
-/// plugin's sticky tile window keeps it from churning. Tile pieces the plugin's rail clearance cut (material bit 29,
-/// 2026-12-12) are gated here: they change with the rails.
+/// plugin's sticky tile window keeps it from churning. Tile pieces the plugin's rail clearance cut (material bit 29)
+/// are gated here: they change with the rails.
 pub const HOST_NEAR: f32 = 24.0;
 
 /// The rebuild reason of a still mover added or removed (asked at once, no gap: the plugin keeps or drops the leaf's
@@ -843,7 +466,7 @@ pub fn host_sig(host: &crate::world::HostWorld, cells: &[(i32, i32)], at: [f32; 
             }
             other = other.wrapping_add(tri_hash(t));
         } else if cells.binary_search(&cell_of(centroid(&t.v))).is_ok() {
-            // 2026-12-12: a tile piece cut by the plugin's rail clearance changes whenever the rails do: gated like them
+            // a tile piece cut by the plugin's rail clearance changes whenever the rails do: gated like them
             if host.clipped.get(i).copied().unwrap_or(false) && near(0).hypot(near(1)) > HOST_NEAR {
                 continue;
             }
@@ -853,7 +476,7 @@ pub fn host_sig(host: &crate::world::HostWorld, cells: &[(i32, i32)], at: [f32; 
     (other, tiles, movers)
 }
 
-/// live_static_bounds=tiles (2026-12-13): world-cache tile triangles the plugin did not cut count only this close (XY)
+/// live_static_bounds=tiles: world-cache tile triangles the plugin did not cut count only this close (XY)
 /// to the skater. Tiles entering the push ahead of the skater are picked up by the recentre (`request_centre_floor`);
 /// a tile change here is a tile loaded or capped where they ride.
 pub const TILE_NEAR: f32 = 40.0;
@@ -865,7 +488,7 @@ pub const TILE_URGENT: f32 = 16.0;
 /// triangles within `TILE_NEAR`, still movers anywhere, other tile triangles within `TILE_URGENT`).
 pub fn host_sig_tiles(host: &crate::world::HostWorld, at: [f32; 2]) -> (u64, u64, u64, u64) {
     let (mut other, mut tiles, mut movers, mut urgent) = (0u64, 0u64, 0u64, 0u64);
-    // 2026-12-13 review: a loaded tile never changes, so the tile parts are the set of tile cells near the skater (a
+    // a loaded tile never changes, so the tile parts are the set of tile cells near the skater (a
     // clearance cut moves triangles out of a tile, which `other` sees within HOST_NEAR, gap-limited like rails)
     for &(cx, cy) in &host.cells {
         let (lo, hi) = ([cx as f32 * CELL, cy as f32 * CELL], [(cx + 1) as f32 * CELL, (cy + 1) as f32 * CELL]);
@@ -1078,7 +701,7 @@ impl On {
         (s.tiles_only || s.store.is_some() && s.stable) && !s.disabled && s.built.is_some()
     }
 
-    /// live_static_bounds=tiles (2026-12-13).
+    /// Whether live_static_bounds=tiles.
     pub fn tiles_only(&self) -> bool {
         self.state.lock().unwrap().tiles_only
     }
@@ -1104,7 +727,7 @@ impl On {
                 return;
             }
             let (Some(t), Some(b), Some(h)) = (target, built, host) else { continue };
-            // an asked build that never got recorded (it failed): ask again after 10 s (2026-12-13 review)
+            // an asked build that never got recorded (it failed): ask again after 10 s
             if asked == builds && last_ask.is_some_and(|a: Instant| a.elapsed() < Duration::from_secs(10)) {
                 continue;
             }
@@ -1432,7 +1055,7 @@ mod tests {
 
     #[test]
     fn tiles_signature_gates_by_distance() {
-        // 2026-12-13 live_static_bounds=tiles: the tile parts are the tile cells near the skater (TILE_NEAR, urgent
+        // live_static_bounds=tiles: the tile parts are the tile cells near the skater (TILE_NEAR, urgent
         // within TILE_URGENT); rails / cut tile pieces count within HOST_NEAR
         let with_cells = |mut h: crate::world::HostWorld, cells: &[(i32, i32)]| {
             h.cells = cells.to_vec();
@@ -1481,8 +1104,8 @@ mod tests {
         let no_rail = host(&quad(0.0, 0.0, 8.0, 8.0, 1.0), &[]);
         assert_eq!(host_sig(&a, &[], at_tile), host_sig(&no_rail, &[], at_tile));
         assert_ne!(host_sig(&a, &[], at_rail), host_sig(&no_rail, &[], at_rail));
-        // 2026-12-12: a tile piece the plugin's rail clearance cut (material bit 29) changes with the rails: in a fallback
-        // cell it counts only within HOST_NEAR like them (run3: 25 "tiles changed where live has no floor" asks)
+        // a tile piece the plugin's rail clearance cut (material bit 29) changes with the rails: in a fallback cell it
+        // counts only within HOST_NEAR like them
         let (mut was_cut, mut cut) = (a.clone(), moved_tile.clone());
         was_cut.clipped = vec![true, true, false, false];
         cut.clipped = vec![true, true, false, false];
@@ -1532,8 +1155,8 @@ mod tests {
 
     #[test]
     fn merge_keeps_tile_floor_under_a_ceiling_where_live_floor_is_missing() {
-        // 2026-12-12 (run3, ss_24 park under an overpass): a live ceiling at 8 m and a roof at 10 m over the whole cell
-        // counted as floor, so the tile floor at 1 m was dropped over a hole in the live floor (fell through there).
+        // a live ceiling at 8 m and a roof at 10 m over the whole cell are not floor: the tile floor at 1 m stays over a
+        // hole in the live floor
         let mut live: Vec<Tri3> = [quad(0.0, 0.0, 32.0, 64.0, 1.0), quad(40.0, 0.0, 64.0, 64.0, 1.0)].concat();
         let ceiling: Vec<Tri3> = quad(0.0, 0.0, 64.0, 64.0, 8.0).iter().map(|t| [t[0], t[2], t[1]]).collect(); // faces down
         live.extend(ceiling);
@@ -1561,9 +1184,9 @@ mod tests {
 
     #[test]
     fn merge_drops_small_tile_copies_on_a_slope() {
-        // 2026-12-12 audit (run4 bowl): a tile triangle smaller than the 2 m lattice, on a 40 degree bank the live store
-        // has too, was kept: its centroid height was compared with the live floor at the nearest lattice point, up to
-        // 1.4 m away (up to 1.2 m lower or higher on that slope), so surfaces doubled up on banks and bowl walls.
+        // a tile triangle smaller than the 2 m lattice, on a 40 degree bank the live store has too, goes: its centroid's
+        // height against the live floor at the nearest lattice point (up to 1.4 m away, so up to 1.2 m lower or higher
+        // on that slope) would keep it, and surfaces would double up on banks and bowl walls
         let z = |x: f32| x * 40f32.to_radians().tan();
         let bank = |x0: f32, y0: f32, x1: f32, y1: f32| -> [Tri3; 2] {
             [[[x0, y0, z(x0)], [x1, y0, z(x1)], [x1, y1, z(x1)]], [[x0, y0, z(x0)], [x1, y1, z(x1)], [x0, y1, z(x0)]]]

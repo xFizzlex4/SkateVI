@@ -29,13 +29,13 @@ pub struct HostWorld {
     /// Per triangle: a world-cache tile triangle live StaticBounds may replace (material bit 31 from the host, set
     /// only with `live_static_bounds=on`); empty = none.
     pub tile: Vec<bool>,
-    /// Per triangle: a still mover's static copy (material bit 30, 2026-12-11 bridge-static): rebuilds at once, at any
+    /// Per triangle: a still mover's static copy (material bit 30, bridge-static): rebuilds at once, at any
     /// distance (`static_bounds::host_sig`); empty = none.
     pub mover: Vec<bool>,
-    /// Per triangle: a tile piece the host's rail clearance cut (material bit 29, 2026-12-12): it changes with the
+    /// Per triangle: a tile piece the host's rail clearance cut (material bit 29): it changes with the
     /// rails, so `static_bounds::host_sig` gates it by distance like them; empty = none.
     pub clipped: Vec<bool>,
-    /// The 64 m world-cache cells (`reuse::seed_cell`) the tile triangles come from, sorted (2026-12-13 tiles mode).
+    /// The 64 m world-cache cells (`reuse::seed_cell`) the tile triangles come from, sorted (tiles mode).
     pub cells: Vec<(i32, i32)>,
 }
 
@@ -63,17 +63,17 @@ pub struct Area {
     /// from scratch.
     pub changed: Option<usize>,
     /// The host set's generation it was built from (0: GTA's own level, no host set), reported once installed
-    /// (`sv_installed_host_generation`, 2026-12-11 bridge-static).
+    /// (`sv_installed_host_generation`, bridge-static).
     pub host_gen: u32,
-    /// live_static_bounds=tiles (2026-12-13): where this area has floor, the tiles the plugin pushed around its host
+    /// live_static_bounds=tiles: where this area has floor, the tiles the plugin pushed around its host
     /// set's centre (recentres are decided from it, `request_centre_floor`). None: the area square / live floor.
     pub floor: Option<Floor>,
-    /// 2026-12-13 rail layer: what this area was built from (GTA space, before the build's filters) when it came from
+    /// Rail layer: what this area was built from (GTA space, before the build's filters) when it came from
     /// the host's set; `compose_overlay` cuts and extends it. None: GTA's own level, or a composed area.
     pub input: Option<Arc<BaseInput>>,
 }
 
-/// The input of a base build (2026-12-13 rail layer): the triangles with their tags; the first `live_n` are GTA's
+/// The input of a base build (rail layer): the triangles with their tags; the first `live_n` are GTA's
 /// live StaticBounds (`live_static_bounds=on`), which the rail clearance never cut (only the host's own triangles).
 pub struct BaseInput {
     pub tris: Vec<([[f32; 3]; 3], u32)>,
@@ -157,7 +157,7 @@ impl StaticWorld {
     }
 
     /// Where GTA's loaded collision is (None: it is not available).
-    /// 2026-12-13 rail layer: the caches of the last base build (`compose_overlay` composes on a copy).
+    /// Rail layer: the caches of the last base build (`compose_overlay` composes on a copy).
     pub fn base_cache(&self) -> &crate::reuse::AreaCache {
         &self.reuse
     }
@@ -268,7 +268,7 @@ impl StaticWorld {
     fn around_on(&mut self, on: &crate::static_bounds::On, host: &Arc<HostWorld>, center: Vec3) -> Result<Area, String> {
         let t0 = std::time::Instant::now();
         let p = [center.x, center.y];
-        // live_static_bounds=tiles (2026-12-13): the host set only, recorded as built so host pushes are gated
+        // live_static_bounds=tiles: the host set only, recorded as built so host pushes are gated
         if on.tiles_only() {
             let mut area = self.around_host(host, center, 0)?;
             area.floor = Some(Floor { cells: Arc::new(host.cells.clone()) });
@@ -373,7 +373,7 @@ impl StaticWorld {
         let pick = t.elapsed();
         crate::ground_at::stage(center, crate::ground_at::GroundIndex::build(tris.iter().map(|t| (t.v, t.material))));
         let ground = t.elapsed() - pick;
-        // 2026-12-13 rail layer: the input is kept for composing the host's rails over this area
+        // the input is kept for composing the host's rails over this area
         let input: Vec<([[f32; 3]; 3], u32)> = tris.iter().map(|t| (t.v, crate::surfaces::tag(t.material, None))).collect();
         let mut area = build_area_reusing(center, input.iter().copied(), &mut self.reuse);
         area.input = Some(Arc::new(BaseInput { tris: input, live_n: live_kept }));
@@ -414,8 +414,8 @@ pub fn build_area_reusing(center: Vec3, tris: impl Iterator<Item = ([[f32; 3]; 3
     build_area_seeding(center, tris, cache, None)
 }
 
-/// 2026-12-13 (Stage 2): a build that seeds. `present`: the 64 m seed cells (`reuse::seed_cell`) whose world-cache
-/// tiles this build's triangles come from; cells that were present in the last build and are not now go to `store`
+/// A build that seeds. `present`: the 64 m seed cells (`reuse::seed_cell`) whose world-cache tiles this build's
+/// triangles come from; cells that were present in the last build and are not now go to `store`
 /// (`AreaCache::extract`), cells new to this build take their seed from it when it has one (`AreaCache::seed`).
 pub struct Seeding<'a> {
     pub present: rustc_hash::FxHashSet<(i32, i32)>,
@@ -479,9 +479,8 @@ fn build_core(
     // Every stage redoes only what lies near a change (`reuse::Dirty::reach`), found with this grid.
     let grid = crate::grid::XyGrid::triangles(curbs::CELL, &gta);
     mark("grid");
-    // 2026-12-13 (perf, dense skatepark: rails 2.1 s, curbs 1.6 s, ply filters 3.8 s one after another): the rail
-    // finder, the curb bevels and the three ply filters read only the input, `dirty` and `grid`, each with its own
-    // cache, so they run side by side on helper threads at this thread's priority. Same answers as in sequence.
+    // The rail finder, the curb bevels and the three ply filters read only the input, `dirty` and `grid`, each with its
+    // own cache, so they run side by side on helper threads at this thread's priority. Same answers as in sequence.
     let crate::reuse::AreaCache { boxes, rails: rail_cache, curbs: curb_cache, interior: interior_prev, caps: caps_prev, buried: buried_prev, .. } = &mut *cache;
     let boxes = &*boxes;
     let inherited: Option<Vec<usize>> = solids.map(|f| (0..gta.len()).filter(|&i| f(i)).collect());
@@ -597,7 +596,7 @@ fn build_core(
     }
 }
 
-/// 2026-12-13 rail layer (option B1): the base area (`input`, built with `base_cache`) with the host's rails over it:
+/// Rail layer (option B1): the base area (`input`, built with `base_cache`) with the host's rails over it:
 /// the host's triangles (not the live ones) cut out of the rails' clearance volumes, the strips appended, and every
 /// stage redone near what changed since the last compose, on `composed` (the caches of the last compose; the base's
 /// own caches never see the rails, so a rail change never dirties the base). An empty `composed` starts from a copy
@@ -843,8 +842,8 @@ fn lead_centre_max(skater: Vec3, velocity: Vec3, build_secs: f32, max: f32) -> V
     skater + ahead.clamp_length_max(max)
 }
 
-/// `request_centre` for a tiles-only area (2026-12-13, after review). Due when the area square rule is
-/// (`needs_recentre_moving` from the installed centre: the square the area keeps triangles in), or when the floor
+/// `request_centre` for a tiles-only area. Due when the area square rule is (`needs_recentre_moving` from the
+/// installed centre: the square the area keeps triangles in), or when the floor
 /// lacks a tile cell within FLOOR_MARGIN of the skater or of the point they reach while the next area builds, and
 /// the latest host set (`latest`: its tile cells) has one of those cells: building on the same push adds no floor.
 pub fn request_centre_floor(built: Vec3, floor: &Floor, latest: Option<&[(i32, i32)]>, skater: Vec3, velocity: Vec3, build_secs: f32, asked: bool) -> Option<Vec3> {
@@ -891,7 +890,7 @@ mod tests {
 
     #[test]
     fn tiles_only_recentres_follow_the_floor() {
-        // 2026-12-13 live_static_bounds=tiles: the floor is the tile cells present; a recentre for floor needs a
+        // live_static_bounds=tiles: the floor is the tile cells present; a recentre for floor needs a
         // missing cell near the skater (or ahead of them) that the latest push has
         let floor = Floor { cells: Arc::new(vec![(0, 0)]) };
         let none = |_: (i32, i32)| false;
@@ -908,8 +907,8 @@ mod tests {
         assert_eq!(request_centre_floor_with(built, &floor, Some(&[(0, 0), (5, 5)]), still, Vec3::ZERO, 1.0, false, &none), None);
         // asked: in place
         assert_eq!(request_centre_floor_with(built, &floor, None, still, Vec3::ZERO, 1.0, true, &none), Some(built));
-        // review #1: in-place builds kept re-anchoring the floor while the area square stayed; past the area rule
-        // (COVER from the installed centre) a recentre is due whatever the floor says
+        // past the area rule (COVER from the installed centre) a recentre is due whatever the floor says, so in-place
+        // builds do not keep re-anchoring the floor while the area square stays
         let full = Floor { cells: Arc::new((-3..=3).flat_map(|x| (-3..=3).map(move |y| (x, y))).collect()) };
         let slow = Vec3::new(3.0, 0.0, 0.0);
         assert_eq!(request_centre_floor_with(Vec3::ZERO, &full, None, Vec3::new(60.0, 0.0, 0.0), slow, 1.0, false, &none), None);
@@ -1315,7 +1314,7 @@ mod tests {
     }
 }
 
-/// 2026-12-13 (perf): `f` over contiguous runs of `0..n` on helper threads at the caller's priority, the runs'
+/// `f` over contiguous runs of `0..n` on helper threads at the caller's priority, the runs'
 /// outputs concatenated in order: for per-item work whose items do not depend on each other (same output as one
 /// loop). Small jobs run on the caller.
 pub(crate) fn parallel_runs<T: Send>(n: usize, f: impl Fn(std::ops::Range<usize>) -> Vec<T> + Sync) -> Vec<T> {
@@ -1354,7 +1353,7 @@ fn sequential() -> bool {
     false
 }
 
-/// 2026-12-13: the calling thread's scheduling priority, for helper threads that work on its behalf (the area build
+/// The calling thread's scheduling priority, for helper threads that work on its behalf (the area build
 /// runs below normal so GTA and the step keep their cores). No-ops off Windows.
 pub(crate) mod priority {
     #[cfg(windows)]

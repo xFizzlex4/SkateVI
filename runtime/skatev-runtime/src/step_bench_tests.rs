@@ -1,4 +1,4 @@
-// Modified by xdyujx for GTA VI (vise-skate), 2026-12-13: new file, physics step cost vs host bodies (GTA VI port;
+// Modified by xdyujx for GTA VI (vise-skate), 2026-12-14: moving triangles carry the runtime's edge data (task 8); 2026-12-13: new file, physics step cost vs host bodies (GTA VI port;
 // Apache-2.0, see NOTICE).
 //! What one Skate step costs with the host's dynamic world around the rider: prop / vehicle bodies with their
 //! triangles, and pedestrians with their ragdoll volumes. Needs the converted Skate data:
@@ -8,9 +8,6 @@ use skate_host::bridge::{Controls, HostBody, Session};
 
 const A: u16 = 0x1000;
 
-fn data_root() -> Option<std::path::PathBuf> {
-    Some(std::env::var_os("SKATEV_DATA_ROOT")?.into())
-}
 
 fn flat() -> Vec<[[f32; 3]; 3]> {
     let l = 200.0;
@@ -85,6 +82,8 @@ fn props(n: usize, at: [f32; 3], r: f32) -> (Vec<HostBody>, Vec<([[f32; 3]; 3], 
             inverse_inertia: [0.0; 3],
             collision_group: 0,
             volumes: Vec::new(),
+            shape_orientation: [0.0, 0.0, 0.0, 1.0],
+            no_reply: false,
         });
     }
     (bodies, tris)
@@ -131,7 +130,7 @@ fn time_ticks(s: &mut Session, n: u32) -> (f64, f64) {
 #[test]
 #[ignore = "needs the converted Skate data (SKATEV_DATA_ROOT)"]
 fn step_bench_host_bodies() {
-    let Some(root) = data_root() else { return eprintln!("SKATEV_DATA_ROOT unset: skipped") };
+    let root = crate::skate_data_root();
     let mut s = Session::new(&root, flat(), Vec::new(), [0.0, 0.0, 0.0], 0.0).unwrap();
     s.activate([0.0, 0.0, 0.0], 0.0).unwrap();
     time_ticks(&mut s, 120); // rolling, warm
@@ -144,7 +143,7 @@ fn step_bench_host_bodies() {
     for (n, r) in [(10usize, 15.0f32), (40, 15.0), (40, 40.0)] {
         let at = s.deck().0;
         let (b, t) = props(n, at, r);
-        s.set_dynamic_surfaces(&t);
+        s.set_dynamic_surfaces(&crate::dynamic::edged(&t));
         s.set_host_bodies(b);
         run(&mut s, &format!("{n} props (bodies + triangles) at {r} m"));
         s.set_host_bodies(Vec::new());
@@ -166,7 +165,7 @@ fn step_bench_host_bodies() {
         for body in &b {
             dense_box(body.position, [1.0, 0.75, 2.2], k, body.tag, &mut t);
         }
-        s.set_dynamic_surfaces(&t);
+        s.set_dynamic_surfaces(&crate::dynamic::edged(&t));
         s.set_host_bodies(b);
         run(&mut s, &format!("{n} bodies x {} triangles ({} moving) at {r} m", 12 * k * k, t.len()));
         s.set_host_bodies(Vec::new());
@@ -177,7 +176,7 @@ fn step_bench_host_bodies() {
 #[test]
 #[ignore = "needs the converted Skate data (SKATEV_DATA_ROOT)"]
 fn step_bench_dense_world() {
-    let Some(root) = data_root() else { return eprintln!("SKATEV_DATA_ROOT unset: skipped") };
+    let root = crate::skate_data_root();
     let ground = dense_ground(256.0, 390); // ~304k triangles, 0.66 m cells
     println!("static ground: {} triangles", ground.len());
     let t0 = std::time::Instant::now();
@@ -193,7 +192,7 @@ fn step_bench_dense_world() {
     for body in &b {
         dense_box(body.position, [1.0, 0.75, 2.2], 6, body.tag, &mut t);
     }
-    s.set_dynamic_surfaces(&t);
+    s.set_dynamic_surfaces(&crate::dynamic::edged(&t));
     s.set_host_bodies(b);
     let (avg, worst) = time_ticks(&mut s, 300);
     println!("dense ground + 40 bodies ({} moving triangles): step avg {avg:.2} ms, worst {worst:.2} ms", t.len());
@@ -203,7 +202,7 @@ fn step_bench_dense_world() {
 #[test]
 #[ignore = "needs the converted Skate data (SKATEV_DATA_ROOT)"]
 fn step_bench_rails() {
-    let Some(root) = data_root() else { return eprintln!("SKATEV_DATA_ROOT unset: skipped") };
+    let root = crate::skate_data_root();
     for n in [0usize, 1000, 4000] {
         let mut rails = Vec::with_capacity(n);
         for i in 0..n {
@@ -225,7 +224,7 @@ fn step_bench_rails() {
 #[test]
 #[ignore = "needs the converted Skate data (SKATEV_DATA_ROOT)"]
 fn step_bench_collision_build() {
-    let Some(root) = data_root() else { return eprintln!("SKATEV_DATA_ROOT unset: skipped") };
+    let root = crate::skate_data_root();
     let b = skate_host::bridge::CollisionBuilder::load(&root).unwrap();
     for n in [100usize, 280, 390] {
         let g = dense_ground(256.0, n);
@@ -240,13 +239,13 @@ fn step_bench_collision_build() {
     }
 }
 
-/// 2026-12-13: what a wipeout costs per step. In game long bails (5-11 s tumbles) ran the step at 30-50 ms against
+/// What a wipeout costs per step. In game long bails (5-11 s tumbles) ran the step at 30-50 ms against
 /// ~9 ms riding. The rider rolls into a ring of walls (radius 10 m) at speed and crashes; steps are timed by player
 /// state, on a bare floor, a dense floor, and with host bodies (props, peds) nearby.
 #[test]
 #[ignore = "needs the converted Skate data (SKATEV_DATA_ROOT)"]
 fn step_bench_wipeout() {
-    let Some(root) = data_root() else { return eprintln!("SKATEV_DATA_ROOT unset: skipped") };
+    let root = crate::skate_data_root();
     let walls = || {
         let mut t = Vec::new();
         for i in 0..24 {
@@ -298,18 +297,18 @@ fn step_bench_wipeout() {
         for body in &b {
             dense_box(body.position, [1.0, 0.75, 2.2], 6, body.tag, &mut t);
         }
-        s.set_dynamic_surfaces(&t);
+        s.set_dynamic_surfaces(&crate::dynamic::edged(&t));
         s.set_host_bodies(b);
     });
     run("bare floor + 40 peds", flat(), &|s| s.set_host_bodies(peds(40, [0.0, 0.0, 0.0], 6.0)));
 }
 
-/// 2026-12-13: a wipeout on the real geometry of the in-game bails that ran the step at 30-50 ms (stairs by the
+/// A wipeout on the real geometry of the in-game bails that ran the step at 30-50 ms (stairs by the
 /// handrail), built from the world-cache tiles (SKATEV_TILES). Rider spawned at each spot, rolled briefly, wipeout forced.
 #[test]
 #[ignore = "needs SKATEV_DATA_ROOT and SKATEV_TILES"]
 fn step_bench_wipeout_real() {
-    let Some(root) = data_root() else { return eprintln!("SKATEV_DATA_ROOT unset: skipped") };
+    let root = crate::skate_data_root();
     let Some(tiles) = std::env::var_os("SKATEV_TILES").map(std::path::PathBuf::from) else { return eprintln!("SKATEV_TILES unset") };
     for (label, at) in [
         ("long bail 1 (11.6 s)", Vec3::new(-2153.46, -5503.67, 5.40)),
@@ -346,13 +345,13 @@ fn step_bench_wipeout_real() {
     }
 }
 
-/// 2026-12-13: in game the step ran at 30-50 ms for 15-20 s while the rider stood still or lay in a bail at one spot
+/// In game the step ran at 30-50 ms for 15-20 s while the rider stood still or lay in a bail at one spot
 /// (40 bodies, same area as a minute before at 4-8 ms), and the log showed the skeleton touching a ped. Here the rider
 /// stands, then wipes out, right against one body: a dense prop / car (triangles) or a ped (capsules).
 #[test]
 #[ignore = "needs the converted Skate data (SKATEV_DATA_ROOT)"]
 fn step_bench_contact() {
-    let Some(root) = data_root() else { return eprintln!("SKATEV_DATA_ROOT unset: skipped") };
+    let root = crate::skate_data_root();
     let case = |label: &str, setup: &dyn Fn(&mut Session, [f32; 3])| {
         let mut s = Session::new(&root, flat(), Vec::new(), [0.0, 0.0, 0.0], 0.0).unwrap();
         s.activate([0.0, 0.0, 0.0], 0.0).unwrap();
@@ -374,7 +373,7 @@ fn step_bench_contact() {
             let c = [at[0] + d + 0.5, 0.5, at[2]];
             let mut t = Vec::new();
             dense_box(c, [0.5, 0.5, 0.5], k, tag, &mut t);
-            s.set_dynamic_surfaces(&t);
+            s.set_dynamic_surfaces(&crate::dynamic::edged(&t));
             s.set_host_bodies(vec![HostBody {
                 tag,
                 position: c,
@@ -385,6 +384,8 @@ fn step_bench_contact() {
                 inverse_inertia: [0.0; 3],
                 collision_group: 0,
                 volumes: Vec::new(),
+                shape_orientation: [0.0, 0.0, 0.0, 1.0],
+                no_reply: false,
             }]);
         });
     }
@@ -405,13 +406,13 @@ fn time_idle(s: &mut Session, n: u32) -> (f64, f64) {
     (total / n as f64, worst)
 }
 
-/// 2026-12-13: a city second as the ride logged it (run 8: ~19 props, ~11 cars, ~56 peds, ~83 vehicles in range, 2.2k
+/// A city second as a ride logged it (~19 props, ~11 cars, ~56 peds, ~83 vehicles in range, 2.2k
 /// rails, 175k area triangles) on the real tiles, rolling; each host part added alone, then all. The step's on-CPU
 /// share in game was 91% at ~7 ms against 1-2.6 ms offline, so the gap is work these parts add.
 #[test]
 #[ignore = "needs SKATEV_DATA_ROOT and SKATEV_TILES"]
 fn step_bench_city() {
-    let Some(root) = data_root() else { return eprintln!("SKATEV_DATA_ROOT unset: skipped") };
+    let root = crate::skate_data_root();
     let Some(tiles) = std::env::var_os("SKATEV_TILES").map(std::path::PathBuf::from) else { return eprintln!("SKATEV_TILES unset") };
     let at = Vec3::new(-2125.0, -5470.0, 4.2);
     let input = crate::bake_tests::area_input(&tiles, [at.x, at.y]);
@@ -428,7 +429,7 @@ fn step_bench_city() {
             let tag = 0x4000_0100 | i as u32;
             dense_box(c, [1.0, 0.75, 2.2], 9, tag, &mut t); // 972 triangles a car
             b.push(HostBody { tag, position: c, orientation: [0.0, 0.0, 0.0, 1.0], linear_velocity: [0.0; 3], angular_velocity: [0.0; 3],
-                inverse_mass: 0.0, inverse_inertia: [0.0; 3], collision_group: 0, volumes: Vec::new() });
+                inverse_mass: 0.0, inverse_inertia: [0.0; 3], collision_group: 0, volumes: Vec::new(), shape_orientation: [0.0, 0.0, 0.0, 1.0], no_reply: false });
         }
         (b, t)
     };
@@ -441,7 +442,7 @@ fn step_bench_city() {
             let tag = 0x4000_0200 | i as u32;
             dense_box(c, [0.4, 0.4, 0.4], 3, tag, &mut t); // 108 triangles a prop (~3k in all with the cars' share)
             b.push(HostBody { tag, position: c, orientation: [0.0, 0.0, 0.0, 1.0], linear_velocity: [0.0; 3], angular_velocity: [0.0; 3],
-                inverse_mass: 0.0, inverse_inertia: [0.0; 3], collision_group: 0, volumes: Vec::new() });
+                inverse_mass: 0.0, inverse_inertia: [0.0; 3], collision_group: 0, volumes: Vec::new(), shape_orientation: [0.0, 0.0, 0.0, 1.0], no_reply: false });
         }
         (b, t)
     };
@@ -485,7 +486,7 @@ fn step_bench_city() {
         if case == "far peds" {
             bodies.extend(peds(56, d, 25.0));
         }
-        s.set_dynamic_surfaces(&tris);
+        s.set_dynamic_surfaces(&crate::dynamic::edged(&tris));
         s.set_host_bodies(bodies);
         if case == "grab lines" || case == "all" {
             let _ = s.set_grab_lines(&lines(d));
@@ -495,13 +496,13 @@ fn step_bench_city() {
     }
 }
 
-/// 2026-12-13: the step under memory contention like GTA's (other threads streaming over big buffers: shared cache and
+/// The step under memory contention like GTA's (other threads streaming over big buffers: shared cache and
 /// bandwidth taken), full area against one cut to 60 m around the rider, with the city's host parts. In game the step
 /// ran ~4x its quiet offline cost while on CPU 91% of the time.
 #[test]
 #[ignore = "needs SKATEV_DATA_ROOT and SKATEV_TILES"]
 fn step_bench_contended() {
-    let Some(root) = data_root() else { return eprintln!("SKATEV_DATA_ROOT unset: skipped") };
+    let root = crate::skate_data_root();
     let Some(tiles) = std::env::var_os("SKATEV_TILES").map(std::path::PathBuf::from) else { return eprintln!("SKATEV_TILES unset") };
     let at = Vec3::new(-2125.0, -5470.0, 4.2);
     let input = crate::bake_tests::area_input(&tiles, [at.x, at.y]);
@@ -571,12 +572,12 @@ fn step_bench_contended() {
     }
 }
 
-/// 2026-12-13: a fingerprint of the rider meeting peds (parts overlapping and around the deck, 200 ticks: deck path,
+/// A fingerprint of the rider meeting peds (parts overlapping and around the deck, 200 ticks: deck path,
 /// host impulses). Run before and after a change to the host-body pairing; the two prints must match.
 #[test]
 #[ignore = "needs SKATEV_DATA_ROOT"]
 fn step_fingerprint_peds() {
-    let Some(root) = data_root() else { return eprintln!("SKATEV_DATA_ROOT unset: skipped") };
+    let root = crate::skate_data_root();
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let mut mix = |v: f32| {
         for b in v.to_bits().to_le_bytes() {

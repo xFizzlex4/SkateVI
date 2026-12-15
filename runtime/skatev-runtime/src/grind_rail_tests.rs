@@ -1,6 +1,6 @@
 // Modified by xdyujx for GTA VI (vise-skate), 2026-12-13: new file, grinds on a narrow sloped handrail (GTA VI port;
 // Apache-2.0, see NOTICE).
-//! 2026-12-13: grinds lost on a sloped stair handrail (GTA -2153.75,-5499.60 .. -2147.65,-5484.71), offline with the
+//! Grinds on a sloped stair handrail (GTA -2153.75,-5499.60 .. -2147.65,-5484.71), offline with the
 //! real Skate engine. Ignored: they need the converted Skate data (SKATEV_DATA_ROOT); the exploration tools also the
 //! world-cache tiles (SKATEV_TILES) or a diag OBJ (GOBJ):
 //!   SKATEV_DATA_ROOT=<dir>\assets cargo test --release -p skatev-runtime --lib grind_rail -- --ignored --nocapture
@@ -10,9 +10,6 @@
 use bevy_math::Vec3;
 use skate_host::bridge::{Controls, Session};
 
-fn data_root() -> Option<std::path::PathBuf> {
-    Some(std::env::var_os("SKATEV_DATA_ROOT")?.into())
-}
 
 const RAIL: [[f32; 3]; 3] = [[-2153.75, -5499.60, 6.17], [-2149.40, -5488.97, 6.17], [-2147.65, -5484.71, 5.08]];
 
@@ -164,7 +161,7 @@ pub(crate) fn attempt(s_root: &std::path::Path, a: &World, along: f32, side: f32
 #[test]
 #[ignore = "needs SKATEV_DATA_ROOT and SKATEV_TILES"]
 fn handrail_grind_explore() {
-    let Some(root) = data_root() else { return eprintln!("SKATEV_DATA_ROOT unset") };
+    let root = crate::skate_data_root();
     let a = match std::env::var("GOBJ") {
         Ok(p) => world_from_obj(&p),
         Err(_) => {
@@ -234,14 +231,14 @@ fn slab_world() -> World {
     World { triangles, tags, rails: vec![RAIL.iter().map(|p| s(*p)).collect()] }
 }
 
-/// 2026-12-13 regression: in game the plugin rides with the board deck and trucks off the world (WORLD_COLLISION 4,
-/// deck_coll_skating=0), and boardslides, 5-0s and 50-50s on this handrail sank through its top in 2-6 ticks: on a top
-/// narrower than the wheel track only the deck (boardslide) or the trucks (5-0, 50-50) rest on it. Each grind, dropped
-/// onto the sloped part moving along it at 4.5 m/s, must hold to the rail's end without the board sinking under the top.
+/// Regression: in game the plugin rides with the board deck and trucks off the world (WORLD_COLLISION 4,
+/// deck_coll_skating=0); on a top narrower than the wheel track only the deck (boardslide) or the trucks (5-0, 50-50)
+/// rest on it, and grinds on this handrail sank through its top. Each grind, dropped onto the sloped part moving along
+/// it at 4.5 m/s, must hold to the rail's end without the board sinking under the top.
 #[test]
 #[ignore = "needs the converted Skate data (SKATEV_DATA_ROOT)"]
 fn handrail_grinds_hold_with_the_deck_off_the_world() {
-    let Some(root) = data_root() else { return eprintln!("SKATEV_DATA_ROOT unset: skipped") };
+    let root = crate::skate_data_root();
     let world = slab_world();
     let before = skate_host::bridge::WORLD_COLLISION.swap(4, std::sync::atomic::Ordering::Relaxed);
     let mut failures = Vec::new();

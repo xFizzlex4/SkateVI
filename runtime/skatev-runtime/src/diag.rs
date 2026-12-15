@@ -1,4 +1,5 @@
-//! 2026-12-13 grind / bail diagnostics: what the installed collision holds where a grind starts or ends, or where the
+// Modified by xdyujx for GTA VI (vise-skate), 2026-12-14 (task 8): dumps take the moving geometry (mesh with edge data, volumes as their probe triangles).
+//! Grind / bail diagnostics: what the installed collision holds where a grind starts or ends, or where the
 //! skater bails. Written to the log on those events only (a few per minute), from a snapshot of each installed area.
 use bevy_math::Vec3;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -150,10 +151,10 @@ pub(crate) fn closest(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
 impl Snapshot {
     /// Writes the triangles within `r` of `p` (GTA space, as OBJ faces) and the rails passing within `r` (as OBJ
     /// lines) to `<log dir>/diag/<what>-<tick>.obj`, at most DUMPS_MAX per session. Returns the file name.
-    /// `dynamic`: the host's moving triangles (props, vehicles; Skate space, as set_dynamic_surfaces gets them), written
-    /// after the static ones under `# dynamic tag <entity tag>` (2026-12-13: two flat-ground stops had props loading
-    /// beside them, and a static-only dump could not show them).
-    pub fn dump_obj(&self, p: Vec3, r: f32, what: &str, tick: u64, dynamic: &[([[f32; 3]; 3], u32, u32)]) -> Option<String> {
+    /// `dynamic`: the host's moving geometry (props, vehicles; Skate space, `dynamic_triangles`: mesh triangles and the
+    /// volumes' probe triangles), written after the static ones under `# dynamic <mesh | volume> tag <entity tag>`: a
+    /// stop can come from a prop loading beside it, which a static-only dump cannot show.
+    pub fn dump_obj(&self, p: Vec3, r: f32, what: &str, tick: u64, dynamic: &crate::dynamic::Geometry) -> Option<String> {
         use std::io::Write;
         let dir = DIR.get()?.join("diag");
         if DUMPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= DUMPS_MAX {
@@ -178,12 +179,12 @@ impl Snapshot {
             writeln!(f, "f {} {} {}", n + 1, n + 2, n + 3).ok()?;
             n += 3;
         }
-        for (t, tag, surface) in dynamic {
+        for (t, tag, surface, kind) in dynamic_triangles(dynamic) {
             let [a, b, c] = t.map(Vec3::from_array);
             if (closest(q, a, b, c) - q).length() > r {
                 continue;
             }
-            writeln!(f, "# dynamic tag {tag:08x} surface {surface:08x}").ok()?;
+            writeln!(f, "# dynamic {kind} tag {tag:08x} surface {surface:08x}").ok()?;
             for v in [a, b, c] {
                 let g = crate::coords::from_skate(v);
                 writeln!(f, "v {:.4} {:.4} {:.4}", g.x, g.y, g.z).ok()?;
@@ -257,4 +258,21 @@ mod tests {
         assert!(g.starts_with("1 triangles within 0.5 m: 0 floor, 0 sloped, 1 steep"), "{g}");
         assert!(s.rails_near(Vec3::new(10.0, 0.0, 1.0), 1.0).starts_with("0 rails"));
     }
+}
+
+/// The host's moving geometry as triangles (Skate space) for the diag views: each mesh triangle with its edge data, and
+/// each contact volume as the probe triangles Skate's line probes see (`kind` says which).
+pub fn dynamic_triangles(g: &crate::dynamic::Geometry) -> Vec<([[f32; 3]; 3], u32, u32, String)> {
+    let mut out: Vec<_> = g
+        .triangles
+        .iter()
+        .map(|t| (t.v, t.tag, t.surface, format!("mesh edge_cos {:?} flags {:#05x}", t.edge_cos, t.flags)))
+        .collect();
+    let mut probe = Vec::new();
+    for v in &g.volumes {
+        probe.clear();
+        skate_core::physics::board_world::probe_triangles(v.primitive, &mut probe);
+        out.extend(probe.iter().map(|t| (t.map(|p| [p.x, p.y, p.z]), v.tag, v.surface, format!("volume {:?}", v.primitive))));
+    }
+    out
 }

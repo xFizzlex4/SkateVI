@@ -1,6 +1,9 @@
 // Modified by xdyujx for GTA VI (vise-skate), 2026-12-13: new file, board deck vs flat imported ground (GTA VI port;
 // Apache-2.0, see NOTICE).
-//! 2026-12-13: sudden stops on flat ground with the deck on the world (WORLD_COLLISION 6, deck_coll_skating=1), offline
+// Modified by xdyujx for GTA VI (vise-skate), 2026-12-14 (task 8 fix round): a moving plate in an opening of the static floor (flush_plate_join_has_no_lateral_contacts).
+// Modified by xdyujx for GTA VI (vise-skate), 2026-12-14: moving triangles carry their edge data (DynTri); a flat
+// moving mesh plate on flat ground (task 8).
+//! Sudden stops on flat ground with the deck on the world (WORLD_COLLISION 6, deck_coll_skating=1), offline
 //! with the real Skate engine on the diag OBJs the stops wrote. Ignored: they need the converted Skate data
 //! (SKATEV_DATA_ROOT):
 //!   SKATEV_DATA_ROOT=<dir>\assets cargo test --release -p skatev-runtime --lib deck_ground -- --ignored --nocapture
@@ -9,19 +12,18 @@
 use bevy_math::Vec3;
 use skate_host::bridge::{Controls, Session};
 
-fn data_root() -> Option<std::path::PathBuf> {
-    Some(std::env::var_os("SKATEV_DATA_ROOT")?.into())
-}
 
 pub(crate) struct Ride {
     pub rows: Vec<String>,
     /// per tick: (state, horizontal deck speed m/s, deck position, Skate space)
     pub trace: Vec<(String, f32, Vec3)>,
+    /// per tick: the solve's contacts (a board part's, normal B toward A, surface tag), Skate space
+    pub contacts: Vec<Vec<(bool, [f32; 3], u32)>>,
 }
 
 /// Spawn on the ground at GTA (x0, y0) facing (x1, y1), settle, then one velocity change: `speed` toward (x1, y1) and
 /// `up` upward (a hop), and ride `ticks` ticks without input.
-pub(crate) fn ride(root: &std::path::Path, w: &crate::grind_rail_tests::World, dynamic: &[[[f32; 3]; 3]], from: [f32; 2], to: [f32; 2], speed: f32, up: f32, ticks: u32, trick: u32, trick_at: u32, push: Option<(u32, f32)>) -> Ride {
+pub(crate) fn ride(root: &std::path::Path, w: &crate::grind_rail_tests::World, dynamic: &[skate_host::bridge::DynTri], from: [f32; 2], to: [f32; 2], speed: f32, up: f32, ticks: u32, trick: u32, trick_at: u32, push: Option<(u32, f32)>) -> Ride {
     let ground = |x: f32, y: f32| -> f32 {
         // the highest triangle over (x, y), GTA space
         let mut best = f32::MIN;
@@ -49,13 +51,12 @@ pub(crate) fn ride(root: &std::path::Path, w: &crate::grind_rail_tests::World, d
     let mut s = Session::new_tagged(root, w.triangles.clone(), w.tags.clone(), w.rails.clone(), spawn, heading).unwrap();
     s.activate(spawn, heading).unwrap();
     if !dynamic.is_empty() {
-        let tris: Vec<([[f32; 3]; 3], u32)> = dynamic.iter().map(|t| (*t, 7)).collect();
-        s.set_dynamic_triangles(&tris);
+        s.set_dynamic_surfaces(dynamic);
     }
     for _ in 0..30 {
         s.tick(Controls::default()).unwrap();
     }
-    let mut r = Ride { rows: Vec::new(), trace: Vec::new() };
+    let mut r = Ride { rows: Vec::new(), trace: Vec::new(), contacts: Vec::new() };
     for t in 0..ticks {
         if t == 0 {
             s.queue_velocity_boost((dir * speed + Vec3::Y * up).to_array(), false);
@@ -94,6 +95,7 @@ pub(crate) fn ride(root: &std::path::Path, w: &crate::grind_rail_tests::World, d
             g.x, g.y, g.z, g.z - ground(g.x, g.y), v.x, v.y, v.z, fwd.y, upv.y, s.score().trick_id
         ));
         r.trace.push((st, h, p));
+        r.contacts.push(s.solve_contacts());
     }
     r
 }
@@ -113,7 +115,7 @@ pub(crate) fn worst_loss(r: &Ride) -> (f32, usize) {
 #[test]
 #[ignore = "needs SKATEV_DATA_ROOT and DOBJ"]
 fn deck_ground_explore() {
-    let Some(root) = data_root() else { return eprintln!("SKATEV_DATA_ROOT unset") };
+    let root = crate::skate_data_root();
     let w = match std::env::var("DOBJ") {
         Ok(obj) => crate::grind_rail_tests::world_from_obj(&obj),
         Err(_) => {
@@ -195,7 +197,127 @@ pub(crate) fn plate_box(c: [f32; 2], size: f32, base: f32, top: f32, cells: usiz
     out
 }
 
-fn plate(w: &crate::grind_rail_tests::World, c: [f32; 2], size: f32, height: f32, cells: usize) -> Vec<[[f32; 3]; 3]> {
+fn plate(w: &crate::grind_rail_tests::World, c: [f32; 2], size: f32, height: f32, cells: usize) -> Vec<skate_host::bridge::DynTri> {
     let g = ground_at(w, c[0], c[1]);
-    plate_box(c, size, g - 0.05, g + height, cells)
+    let tris: Vec<_> = plate_box(c, size, g - 0.05, g + height, cells).into_iter().map(|t| (t, 7, 0)).collect();
+    crate::dynamic::edged(&tris)
+}
+
+/// Packed surface of the moving plate in `flat_mesh_plate_has_no_lateral_contacts`: audio 1 (the static floor's is 0),
+/// same physics, so the plate's contacts are told apart by their tag alone.
+const PLATE_SURFACE: u32 = 1;
+
+/// The flat_mesh_plate ride: a flat static floor (GTA z = 0) and a 2 m (along GTA y) x 1 m moving mesh plate of two
+/// triangles, its top `top` m above the floor, centred at the origin, wound up, with the edge data the runtime gives a
+/// model's mesh; the board rolls at 6 m/s along +y over it, with the deck on the world (mask 6).
+fn plate_ride(root: &std::path::Path, top: f32) -> Ride {
+    let s = |x: f32, y: f32, z: f32| crate::coords::to_skate(Vec3::new(x, y, z)).to_array();
+    let l = 30.0;
+    let w = crate::grind_rail_tests::World {
+        triangles: vec![[s(-l, -l, 0.), s(l, -l, 0.), s(l, l, 0.)], [s(-l, -l, 0.), s(l, l, 0.), s(-l, l, 0.)]],
+        tags: vec![0, 0],
+        rails: Vec::new(),
+    };
+    let tag = 2 << 28 | 9 | crate::dynamic::DYNAMIC_TAG;
+    let plate = crate::dynamic::edged(&[
+        ([s(-0.5, -1., top), s(0.5, -1., top), s(0.5, 1., top)], tag, PLATE_SURFACE),
+        ([s(-0.5, -1., top), s(0.5, 1., top), s(-0.5, 1., top)], tag, PLATE_SURFACE),
+    ]);
+    let before = skate_host::bridge::WORLD_COLLISION.swap(6, std::sync::atomic::Ordering::Relaxed);
+    let r = ride(root, &w, &plate, [0.0, -4.0], [0.0, 4.0], 6.0, 0.0, 90, 0, u32::MAX, None);
+    skate_host::bridge::WORLD_COLLISION.store(before, std::sync::atomic::Ordering::Relaxed);
+    r
+}
+
+/// The deck's horizontal speed (m/s) at the last tick before the board reached the plate (its centre 1.5 m short of
+/// the plate's near edge) and at the first tick after it left (1.5 m past the far edge), GTA y.
+/// The second is 0 when the board never got past.
+fn speed_across_plate(r: &Ride) -> (f32, f32) {
+    speed_between(r, -2.5, 2.5)
+}
+
+/// The deck's horizontal speed (m/s) at the last tick with its GTA y under `from` and at the first one over `to` (0
+/// when it never got there).
+fn speed_between(r: &Ride, from: f32, to: f32) -> (f32, f32) {
+    let y = |p: Vec3| crate::coords::from_skate(p).y;
+    let before = r.trace.iter().rev().find(|t| y(t.2) < from).expect("the ride started before the plate").1;
+    let after = r.trace.iter().find(|t| y(t.2) > to).map_or(0.0, |t| t.1);
+    (before, after)
+}
+
+/// A mat on the ground: a flat static floor (GTA z = 0) with a 2 x 2 m opening (x -1..1,
+/// y 0..2) that a moving mesh plate of two triangles fills, with the edge data the runtime gives a model's mesh: it
+/// stands `crack` m short of the opening's edges along y, its top `rise` m above the floor. The board rolls at 6 m/s
+/// along +y from the floor over the plate and back onto the floor, with the deck on the world (mask 6).
+fn join_ride(root: &std::path::Path, crack: f32, rise: f32) -> Ride {
+    let s = |x: f32, y: f32| crate::coords::to_skate(Vec3::new(x, y, 0.)).to_array();
+    let rect = |x0: f32, y0: f32, x1: f32, y1: f32| [[s(x0, y0), s(x1, y0), s(x1, y1)], [s(x0, y0), s(x1, y1), s(x0, y1)]];
+    let up = |t: [[f32; 3]; 3]| t.map(|v| [v[0], v[1] + rise, v[2]]);
+    let l = 30.0;
+    let triangles: Vec<_> = [rect(-l, -l, l, 0.), rect(-l, 2., l, l), rect(-l, 0., -1., 2.), rect(1., 0., l, 2.)].concat();
+    let n = triangles.len();
+    let w = crate::grind_rail_tests::World { triangles, tags: vec![0; n], rails: Vec::new() };
+    let tag = 2 << 28 | 9 | crate::dynamic::DYNAMIC_TAG;
+    let plate: Vec<_> = rect(-1., crack, 1., 2. - crack).into_iter().map(|t| (up(t), tag, PLATE_SURFACE)).collect();
+    let before = skate_host::bridge::WORLD_COLLISION.swap(6, std::sync::atomic::Ordering::Relaxed);
+    let r = ride(root, &w, &crate::dynamic::edged(&plate), [0.0, -4.0], [0.0, 6.0], 6.0, 0.0, 100, 0, u32::MAX, None);
+    skate_host::bridge::WORLD_COLLISION.store(before, std::sync::atomic::Ordering::Relaxed);
+    r
+}
+
+/// A moving mesh plate lying in an opening of the static floor (its edges on the floor's
+/// edges: flush, 1.5 cm short of them, 5 mm proud) is no obstacle either way across: no board contact (with the plate
+/// or the floor) leans sideways (a horizontal normal component above 0.3), and the board keeps its speed (less than 0.3
+/// m/s lost) from 1.5 m before the plate to 1.5 m past it. Needs the converted Skate data (SKATEV_DATA_ROOT; fails
+/// without it).
+#[test]
+#[ignore = "needs SKATEV_DATA_ROOT"]
+fn flush_plate_join_has_no_lateral_contacts() {
+    let root = crate::skate_data_root();
+    let _turn = crate::dynamic_exchange_tests::riding_mask_turn();
+    for (crack, rise) in [(0.0, 0.0), (0.015, 0.0), (0.0, 0.005)] {
+        let r = join_ride(&root, crack, rise);
+
+        let touched_plate = r.contacts.iter().flatten().any(|c| c.0 && c.2 == PLATE_SURFACE);
+        let lateral: Vec<(usize, u32, [f32; 3])> = r
+            .contacts
+            .iter()
+            .enumerate()
+            .flat_map(|(t, c)| c.iter().filter(|c| c.0 && c.1[0].hypot(c.1[2]) > 0.3).map(move |c| (t, c.2, c.1)))
+            .collect();
+        let (before, after) = speed_between(&r, -1.5, 3.5);
+        assert!(touched_plate, "crack {crack} rise {rise}: the board never touched the plate");
+        assert!(lateral.is_empty(), "crack {crack} rise {rise}: lateral board contacts (tick, surface, normal): {lateral:?}");
+        assert!(before - after < 0.3, "crack {crack} rise {rise}: speed {before:.2} m/s before the plate, {after:.2} after");
+    }
+}
+
+/// No "invisible obstacles on flat ground with the deck on": a moving mesh plate flush (within 1 cm) with flat static
+/// ground is no obstacle. With its edge data (the seam between its two triangles internal, its open outer edges bent to
+/// its face normal), no board contact with it leans sideways (a horizontal normal component above 0.3) and the board
+/// keeps its speed across it (less than 0.3 m/s lost). Needs the converted Skate data (SKATEV_DATA_ROOT; fails
+/// without it).
+#[test]
+#[ignore = "needs SKATEV_DATA_ROOT"]
+fn flat_mesh_plate_has_no_lateral_contacts() {
+    let root = crate::skate_data_root();
+    let _turn = crate::dynamic_exchange_tests::riding_mask_turn();
+    // the plate's top 1 cm above the floor
+    let r = plate_ride(&root, 0.01);
+
+    let plate: Vec<(usize, [f32; 3])> = r
+        .contacts
+        .iter()
+        .enumerate()
+        .flat_map(|(t, c)| c.iter().filter(|c| c.0 && c.2 == PLATE_SURFACE).map(move |c| (t, c.1)))
+        .collect();
+    assert!(!plate.is_empty(), "the board never touched the plate");
+    let lateral: Vec<_> = plate.iter().filter(|(_, n)| n[0].hypot(n[2]) > 0.3).collect();
+    let (before, after) = speed_across_plate(&r);
+    for (row, contacts) in r.rows.iter().zip(&r.contacts) {
+        let on_plate: Vec<_> = contacts.iter().filter(|c| c.2 == PLATE_SURFACE).map(|c| (c.0, c.1.map(|x| (x * 100.0).round() / 100.0))).collect();
+        println!("{row} plate contacts {on_plate:?}");
+    }
+    assert!(lateral.is_empty(), "lateral board contacts with the plate (tick, normal): {lateral:?}");
+    assert!(before - after < 0.3, "speed {before:.2} m/s before the plate, {after:.2} after");
 }
