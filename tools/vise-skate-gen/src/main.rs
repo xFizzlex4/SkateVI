@@ -31,7 +31,7 @@
 //!                                             drawable / fragment the names list names and every vehicle model with a
 //!                                             bound, plus every placed model of the placement index when --placements
 //!                                             names one (needs only --game, --names and --out: the runtime runs it)
-//!   vise-skate-gen --version-number           the format_version and generator_version prop-bake writes ("2 7")
+//!   vise-skate-gen --version-number           the format_version and generator_version prop-bake writes ("2 6")
 //!
 //! Common options / environment (as setup.ps1 sets them for the Python generators):
 //!   --game DIR      VISE_SKATE_GAME: the game dump (game_scarlett_master.exe + .rpf archives)

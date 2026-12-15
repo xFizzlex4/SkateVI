@@ -1,5 +1,5 @@
 // Written by xdyujx for GTA VI (vise-skate), 2026-12-14 (task 10): the GTA VI bound decode moved here from skatev-runtime's static_bounds.rs (Apache-2.0, see NOTICE), so the Setup bake and the runtime's live read run the same code; the prop rule set reads materials.
-// Modified by xdyujx for GTA VI (vise-skate): PROP_TRANSLATION (both caches' generator_version) and its pinned golden output; a file with no composite falls back to its largest decodable geometry bound; a prop keeps only the children people collide with, and one with none of them is an empty shape (no collision); a box child enclosing the other pieces (an envelope) is left out, by the rule the entity-bounds generator shares.
+// Modified by xdyujx for GTA VI (vise-skate): PROP_TRANSLATION (both caches' generator_version) and its pinned golden output; a file with no composite falls back to its largest decodable geometry bound; a prop keeps only the children people collide with, and one with none of them is an empty shape (no collision).
 //! GTA VI 1.0.2.1 bound trees (`.zbn` resources, the bounds in `.zft` / `.zdr` and the live ones in GTA's memory)
 //! decoded through [`Mem`]: live = `ReadProcessMemory` on the game process (the runtime's `static_bounds::Live`), a
 //! file = its decoded virtual block ([`FileMem`], mapped at [`BASE`]).
@@ -8,8 +8,7 @@
 //! - the static map's (`decode_root`): the world-cache generator's walk (`tools/vise-skate-gen/src/worldcache.rs`):
 //!   the flag rule, type 13 as a prism, primitives tessellated;
 //! - a prop's (`decode_prop`): the same flag rule (the children people collide with: a weapon-, camera- or
-//!   vehicle-only child is left out) and the entity-bounds generator's envelope rule (`EnvelopeUnion`: a box child
-//!   enclosing the other pieces is left out), type 13 an 8-corner box (mesh triangles), spheres, capsules, cylinders,
+//!   vehicle-only child is left out), type 13 an 8-corner box (mesh triangles), spheres, capsules, cylinders,
 //!   right-angled boxes and vehicle wheel discs (type 8) kept as `prop_model` primitives, every part with its
 //!   GTA material (the low byte of the material id, as the world cache reads it: a geometry polygon's from the bound's
 //!   material table `+0xF0` through its polygon material index `+0x118`, a primitive bound's at `+0x4C`).
@@ -30,8 +29,7 @@ use crate::prop_model::{build_prop_model, Primitive, PropModel};
 /// 2). 4: the cache index carries each model's triangle count (`prop_cache` format 2) and the no-composite fallback
 /// needs a geometry box with volume. 5: a prop keeps only the children people collide with (`keep_child`). 6: a bound
 /// whose children people never collide with is an empty shape (no collision), not a failed decode (the entity's box).
-/// 7: a box child enclosing every other piece (a vehicle's envelope, `EnvelopeUnion`) is left out.
-pub const PROP_TRANSLATION: u32 = 7;
+pub const PROP_TRANSLATION: u32 = 6;
 
 /// The 1.0.2.1 image's size (its PE `SizeOfImage`).
 pub const IMAGE_SIZE: u32 = 0x0B06_D000;
@@ -209,51 +207,11 @@ fn keep_child(tf: u64, inc: u64) -> bool {
     (tf == 0 && inc == 0) || (inc & PED != 0 && tf & FOLIAGE == 0 && tf & STAIRS == 0)
 }
 
-/// A box child with more volume than this share of the other pieces' union box, enclosing them all, is an envelope.
-pub const BOX_ENVELOPE: f64 = 0.5;
-/// How far (m) inside the other pieces' union box an envelope's faces may lie.
-pub const ENVELOPE_SLACK: f64 = 0.05;
-
-/// The union box of a bound's pieces that are not box children, for the envelope rule. Every vehicle child carries the
-/// same type / include flags, so the flags cannot tell the body from a box child enclosing the whole vehicle
-/// [static: stanier.zft child 9, 2.0 x 5.2 x 1.3 m]; kept, it turns the vehicle back into a box.
-#[derive(Clone, Copy, Debug)]
-pub struct EnvelopeUnion {
-    pub volume: f64,
-    lo: V3,
-    hi: V3,
-}
-
-impl EnvelopeUnion {
-    /// The union of `non_box` (each piece's lo, hi), of three pieces or more (fewer: no union, nothing is an envelope).
-    /// Python's min / max per axis (the first of equal values wins), as the entity-bounds reference reads it.
-    pub fn of(non_box: &[(V3, V3)]) -> Option<EnvelopeUnion> {
-        if non_box.len() < 3 {
-            return None;
-        }
-        let py_min = |a: f64, b: f64| if b < a { b } else { a };
-        let py_max = |a: f64, b: f64| if b > a { b } else { a };
-        let lo: V3 = std::array::from_fn(|k| non_box.iter().map(|b| b.0[k]).reduce(py_min).unwrap());
-        let hi: V3 = std::array::from_fn(|k| non_box.iter().map(|b| b.1[k]).reduce(py_max).unwrap());
-        let volume = (hi[0] - lo[0]) * (hi[1] - lo[1]) * (hi[2] - lo[2]);
-        (volume != 0.0).then_some(EnvelopeUnion { volume, lo, hi })
-    }
-
-    /// Whether a box child spanning `lo`..`hi` is an envelope: it encloses the union (within `ENVELOPE_SLACK`) and has
-    /// more than `BOX_ENVELOPE` of its volume. A large box beside the other pieces (a barricade's legs) is real.
-    pub fn is_envelope(&self, lo: V3, hi: V3) -> bool {
-        let encloses = (0..3).all(|k| lo[k] <= self.lo[k] + ENVELOPE_SLACK && hi[k] >= self.hi[k] - ENVELOPE_SLACK);
-        encloses && (hi[0] - lo[0]) * (hi[1] - lo[1]) * (hi[2] - lo[2]) > BOX_ENVELOPE * self.volume
-    }
-}
-
 /// Counts of one decode / walk.
 #[derive(Default, Debug, Clone)]
 pub struct Stats {
     pub child_kept: usize,
     pub child_dropped: usize,
-    /// Box children left out as envelopes (`EnvelopeUnion`), prop decode only.
-    pub envelopes: usize,
     pub tris: usize,
     pub primitives: usize,
     pub bad_index: usize,
@@ -285,15 +243,6 @@ impl Vt {
 struct PropSink {
     prims: Vec<(Primitive, u8)>,
     mats: Vec<u8>,
-    leaves: Vec<Leaf>,
-}
-
-/// One kept child bound of a prop decode: the walk's triangles and the primitives it gave, and whether it is a box
-/// child (type 3), for the envelope rule.
-struct Leaf {
-    mesh: std::ops::Range<usize>,
-    prims: std::ops::Range<usize>,
-    is_box: bool,
 }
 type Prims<'a> = Option<&'a mut PropSink>;
 
@@ -394,18 +343,6 @@ fn walk_in(m: &impl Mem, vt: Vt, o: u64, mat: &Mat, flags: (u64, u64), depth: u8
         st.child_dropped += 1;
         return Ok(());
     }
-    let start = (out.len(), prims.as_deref().map_or(0, |s| s.prims.len()));
-    walk_leaf(m, vt, o, &h, mat, out, prims, st)?;
-    if let Some(s) = prims.as_deref_mut() {
-        s.leaves.push(Leaf { mesh: start.0..out.len(), prims: start.1..s.prims.len(), is_box: t == T_BOX });
-    }
-    Ok(())
-}
-
-/// One kept child bound `o` (header `h`) that is not a composite: its triangles into `out`, its primitives (props).
-#[allow(clippy::too_many_arguments)]
-fn walk_leaf(m: &impl Mem, vt: Vt, o: u64, h: &[u8], mat: &Mat, out: &mut Vec<[V3; 3]>, prims: &mut Prims, st: &mut Stats) -> R<()> {
-    let t = h[0x10];
     if t == T_BVH || t == T_GEOM {
         st.child_kept += 1;
         let (nv, np) = (u32_at(&h, 0xD0) as usize, u32_at(&h, 0xD4) as usize);
@@ -573,34 +510,8 @@ pub fn decode_prop(m: &impl Mem, image: Option<u64>, root: u64, st: &mut Stats) 
     let (mut out, mut sink) = (Vec::new(), PropSink::default());
     walk(m, Vt(image, true), root, &None, (0, 0), 0, &mut out, &mut Some(&mut sink), st).map_err(|_| ())?;
     debug_assert_eq!(out.len(), sink.mats.len());
-    let (mut mesh_kept, mut prims_kept) = (vec![true; out.len()], vec![true; sink.prims.len()]);
-    for leaf in envelopes(&sink.leaves, &out, &sink.prims) {
-        st.envelopes += 1;
-        leaf.mesh.clone().for_each(|i| mesh_kept[i] = false);
-        leaf.prims.clone().for_each(|i| prims_kept[i] = false);
-    }
-    let mesh = out.into_iter().zip(sink.mats).zip(mesh_kept).filter_map(|(t, keep)| keep.then_some(t)).collect();
-    let prims = sink.prims.into_iter().zip(prims_kept).filter_map(|(p, keep)| keep.then_some(p)).collect();
-    Ok(PropDecode { mesh, prims })
-}
-
-/// The box children of a prop decode that are envelopes (`EnvelopeUnion`): `mesh` and `prims` are the walk's output
-/// the leaves index.
-fn envelopes<'a>(leaves: &'a [Leaf], mesh: &[[V3; 3]], prims: &[(Primitive, u8)]) -> Vec<&'a Leaf> {
-    let span = |leaf: &Leaf| -> Option<(V3, V3)> {
-        let points = leaf.mesh.clone().flat_map(|i| mesh[i]);
-        let corners = leaf.prims.clone().flat_map(|i| {
-            let (lo, hi) = prims[i].0.bounds();
-            [lo.map(f64::from), hi.map(f64::from)]
-        });
-        points.chain(corners).fold(None, |span, p| {
-            let (lo, hi) = span.unwrap_or((p, p));
-            Some((std::array::from_fn(|k| lo[k].min(p[k])), std::array::from_fn(|k| hi[k].max(p[k]))))
-        })
-    };
-    let non_box: Vec<(V3, V3)> = leaves.iter().filter(|l| !l.is_box).filter_map(span).collect();
-    let Some(union) = EnvelopeUnion::of(&non_box) else { return Vec::new() };
-    leaves.iter().filter(|l| l.is_box && span(l).is_some_and(|(lo, hi)| union.is_envelope(lo, hi))).collect()
+    let mesh = out.into_iter().zip(sink.mats).collect();
+    Ok(PropDecode { mesh, prims: sink.prims })
 }
 
 /// `decode_prop` with the acceptance rule both prop sources apply: a bound with an undecoded type or a bad polygon
@@ -993,60 +904,6 @@ mod tests {
         assert_eq!(st.unknown_type, 1);
     }
 
-    /// A composite (+0x100) of `boxes` box children and `spheres` sphere children ((lo, hi) each), in that order, no
-    /// child matrices or flags.
-    fn composite_of(boxes: &[([f32; 3], [f32; 3])], spheres: &[([f32; 3], [f32; 3])]) -> Vec<u8> {
-        let mut b = vec![0u8; 0x1000];
-        let children: Vec<(u8, ([f32; 3], [f32; 3]))> =
-            boxes.iter().map(|x| (T_BOX, *x)).chain(spheres.iter().map(|x| (0u8, *x))).collect();
-        b[0x110] = T_COMPOSITE;
-        put(&mut b, 0x170, &p(0x900));
-        put(&mut b, 0x198, &(children.len() as u16).to_le_bytes());
-        put(&mut b, 0x19A, &(children.len() as u16).to_le_bytes());
-        for (i, (ty, (lo, hi))) in children.iter().enumerate() {
-            let o = 0x200 + 0x80 * i;
-            b[o + 0x10] = *ty;
-            for k in 0..3 {
-                put(&mut b, o + 0x30 + 4 * k, &lo[k].to_le_bytes());
-                put(&mut b, o + 0x20 + 4 * k, &hi[k].to_le_bytes());
-            }
-            put(&mut b, 0x900 + 8 * i, &p(o as u64));
-        }
-        b
-    }
-
-    /// A sphere bound's box: centre `c`, radius `r`.
-    fn ball(c: [f32; 3], r: f32) -> ([f32; 3], [f32; 3]) {
-        (c.map(|x| x - r), c.map(|x| x + r))
-    }
-
-    #[test]
-    fn a_box_enclosing_every_other_piece_is_an_envelope_and_left_out() {
-        // Arrange: three 0.3 m balls (a car's real parts) and a 2 m box around all of them (its envelope helper)
-        let parts = [ball([-0.6, 0.0, 0.0], 0.3), ball([0.6, 0.0, 0.0], 0.3), ball([0.0, 0.6, 0.0], 0.3)];
-        let envelope = ([-1.0, -1.0, -1.0], [1.0, 1.0, 1.0]);
-
-        // Act
-        let d = file_prop(composite_of(&[envelope], &parts)).unwrap();
-
-        // Assert: the three balls stay, the box is gone
-        let kinds: Vec<bool> = d.prims.iter().map(|(p, _)| matches!(p, Primitive::Sphere { .. })).collect();
-        assert_eq!(kinds, vec![true, true, true], "{:?}", d.prims);
-    }
-
-    #[test]
-    fn a_props_single_box_is_its_shape() {
-        // Arrange: a crate: one box child and nothing else
-        let crate_box = ([-0.25, -0.25, 0.0], [0.25, 0.25, 0.5]);
-
-        // Act
-        let d = file_prop(composite_of(&[crate_box], &[])).unwrap();
-
-        // Assert
-        assert_eq!(d.prims.len(), 1, "{:?}", d.prims);
-        assert!(matches!(d.prims[0].0, Primitive::Box { .. }));
-    }
-
     #[test]
     fn an_undecoded_type_is_no_shape() {
         let mut b = block();
@@ -1147,15 +1004,13 @@ mod tests {
         let model = file_prop(golden()).unwrap().model();
         assert_eq!((model.prims.len(), model.mesh.len()), (7, 13), "the fixture covers every part kind: {:?}", model.prims);
         let no_collision = file_prop(weapon_only()).unwrap().model();
-        let parts = [ball([-0.6, 0.0, 0.0], 0.3), ball([0.6, 0.0, 0.0], 0.3), ball([0.0, 0.6, 0.0], 0.3)];
-        let enveloped = file_prop(composite_of(&[([-1.0, -1.0, -1.0], [1.0, 1.0, 1.0])], &parts)).unwrap().model();
 
-        let bytes = crate::prop_cache::encode_cache(&std::collections::BTreeMap::from([(1, model), (2, no_collision), (3, enveloped)]), 0);
+        let bytes = crate::prop_cache::encode_cache(&std::collections::BTreeMap::from([(1, model), (2, no_collision)]), 0);
         let hash = bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
 
         assert_eq!(
             (PROP_TRANSLATION, hash),
-            (7, 0x848f_109a_5dd7_d615),
+            (6, 0xa123_8d7b_3a97_667c),
             "the prop translation changed (svwc::zbn, svwc::prop_model or the cache encoding): raise PROP_TRANSLATION, then pin the new (PROP_TRANSLATION, hash) here"
         );
     }
