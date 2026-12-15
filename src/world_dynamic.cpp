@@ -793,8 +793,8 @@ void refresh_facts(Track& t, ULONGLONG now) {
         vise::NativeCall c;
         c.push_handle(t.h);
         c.push_i32(-1);  // the driver seat
-        // a failed read counts as driven: its motion stays a strike, as before the runtime knew of drivers
-        t.f_driven = !(nat(nh::IS_VEHICLE_SEAT_FREE, c, "IS_VEHICLE_SEAT_FREE") && c.return_bool(0));
+        const bool read = nat(nh::IS_VEHICLE_SEAT_FREE, c, "IS_VEHICLE_SEAT_FREE");
+        t.f_driven = propstate::driver_seat_taken(read, read && c.return_bool(0));
     }
     const uint8_t bits = (t.f_static ? 1 : 0) | (t.f_frozen ? 2 : 0);
     if (!s.facts_logged.insert({t.model, bits}).second) return;  // each distinct (model, static, frozen) logs once
