@@ -1,4 +1,4 @@
-// Modified by xdyujx for GTA VI (vise-skate), 2026-12-13: a proxy strikes by the host's own motion (`own`), not the solve's carry of it; 2026-12-14: exchange_bound, begins_placed; the approach at the contact points and an overlap deeper than it explains (Approach), the body's own weight, ContactEpisodes; the two-body reduced mass and the body's ground in exchange_bound, a host-driven impact a hit, ground_after_bound; a hit's collision once across its solves (ContactEpisodes), ending when the two part; a body's motion its pushes explain (PushEcho: one summed push a tick, signed work, no more than the motion GTA shows, measured along the normal) no strike. Apache-2.0, see runtime/NOTICE.
+// Modified by xdyujx for GTA VI (vise-skate), 2026-12-13: a proxy strikes by the host's own motion (`own`), not the solve's carry of it; 2026-12-14: exchange_bound, begins_placed; the approach at the contact points and an overlap deeper than it explains (Approach), the body's own weight, ContactEpisodes; the two-body reduced mass and the body's ground in exchange_bound, a host-driven impact a hit, ground_after_bound; a hit's collision once across its solves (ContactEpisodes), ending when the two part; a body's motion its pushes explain (PushEcho: one summed push a tick, signed work, drained at the peaks of the motion GTA shows, measured along the normal) no strike. Apache-2.0, see runtime/NOTICE.
 //! SkateV: impacts driven by a foreign host's moving bodies (GTA vehicles and
 //! props joining the board/skater solve as attached proxies, skate-host
 //! `host_bodies`), resolved before the shared solve as a two-body rigid
@@ -126,14 +126,17 @@ impl Push {
 /// contact's normal (`along`) may be his pushes returning, not its host driving it.
 /// - A push adds the work it does on the body, signed (`with`): one against its motion (the body giving its energy
 ///   back to him) takes energy out.
-/// - It holds no more than GTA has shown it moving with since GTA took the pushes up (`seen`): the most kinetic energy
-///   of its reports. A push GTA damped or did not apply left less than its work.
+/// - What its spring holds is all kinetic at the peak of each swing: once GTA has taken the pushes up, each peak of the
+///   kinetic energy it reports is all the body still holds, and a body it reports still holds nothing (`seen`). A push
+///   GTA damped or did not apply, and the swings its suspension damps, drain it.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct PushEcho {
-    /// The pushes' work, from what it held before each push.
-    work: f32,
-    /// The most kinetic energy GTA has reported for the body since it took the pushes up (none until it has).
-    shown: Option<f32>,
+    energy: f32,
+    /// GTA's last report since it took the pushes up: its kinetic energy, and whether it rose to it.
+    last_seen: Option<(f32, bool)>,
+    /// GTA reported the body before taking the last pushes up: its first report after is somewhere in the swing they
+    /// started, not where they started it.
+    taken_up_late: bool,
 }
 
 impl PushEcho {
@@ -148,19 +151,28 @@ impl PushEcho {
         let work = dot(j, v(body.rates.linear_velocity))
             + dot(l, v(body.rates.angular_velocity))
             + 0.5 * (dot(j, j) * inverse_mass + dot(l, mul(&rows(body.rates.world_inverse_inertia), l)));
-        PushEcho { work: (self.energy() as f64 + work).max(0.0) as f32, shown: None }
+        PushEcho { energy: (self.energy as f64 + work).max(0.0) as f32, last_seen: None, taken_up_late: false }
     }
 
     /// With GTA's report of the body: its `kinetic` energy (`kinetic_energy`), and whether GTA has `taken_up` the
     /// pushes (no carry of them is left in the solve). Until it has, the report is from before them.
     pub fn seen(self, kinetic: f32, taken_up: bool) -> Self {
-        let shown = taken_up.then(|| self.shown.map_or(kinetic, |most| most.max(kinetic)));
-        PushEcho { shown, ..self }
+        if !taken_up {
+            return PushEcho { last_seen: None, taken_up_late: true, ..self };
+        }
+        let energy = match self.last_seen {
+            Some((last, _)) if last == 0.0 && kinetic == 0.0 => 0.0,
+            Some((peak, rose_to_it)) if rose_to_it && kinetic <= peak => self.energy.min(peak),
+            _ => self.energy,
+        };
+        // the first report after pushes GTA took up at once is where they started the motion: risen to
+        let rising = self.last_seen.map_or(!self.taken_up_late, |(last, _)| kinetic > last);
+        PushEcho { energy, last_seen: Some((kinetic, rising)), ..self }
     }
 
     /// What it holds (J).
     pub fn energy(&self) -> f32 {
-        self.shown.map_or(self.work, |most| self.work.min(most))
+        self.energy
     }
 
     /// The fastest the body's point at `offset` from its centre can move along `normal` with that energy:
@@ -168,7 +180,7 @@ impl PushEcho {
     fn along(&self, offset: V, normal: V, body: &BodySnapshot) -> f64 {
         let turn = cross(offset, normal);
         let compliance = body.inertia.inverse_mass as f64 + dot(turn, mul(&rows(body.rates.world_inverse_inertia), turn));
-        (2.0 * self.energy() as f64 * compliance / dot(normal, normal)).max(0.0).sqrt()
+        (2.0 * self.energy as f64 * compliance / dot(normal, normal)).max(0.0).sqrt()
     }
 }
 

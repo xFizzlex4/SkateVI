@@ -174,7 +174,7 @@ pub(crate) struct Proxies {
     /// The rider's contacts with host bodies across solves (`collect`).
     pub episodes: ContactEpisodes,
     /// Per body that returns pushes (`HostBody::returns_pushes`), by tag: the energy the pushes the host was told to
-    /// apply left in it, no more than GTA has shown it moving with (`PushEcho`). Its own motion within what that
+    /// apply left in it, drained by GTA's reports of its motion (`PushEcho`). Its own motion within what that
     /// energy allows may be those pushes coming back (a parked car rocking on its suspension), not a strike.
     pub echo: std::collections::HashMap<u32, PushEcho>,
     /// Per proxy: this tick's pushes the host is told to apply to it (host-driven impacts and reported rows), summed;
@@ -383,7 +383,7 @@ impl Proxies {
             }
             self.bodies.push(b);
         }
-        // GTA's report of each body bounds its echo (`PushEcho::seen`); a body that no longer returns pushes or that
+        // GTA's report of each body drains its echo (`PushEcho::seen`); a body that no longer returns pushes or that
         // the host no longer sends keeps none.
         let mut echo = std::mem::take(&mut self.echo);
         for (h, b) in self.inputs.iter().zip(&self.bodies) {

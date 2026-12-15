@@ -228,25 +228,59 @@ fn a_push_against_its_swing_takes_the_echo_back_out() {
     assert!(echo.energy() > 20.0 && stopped.energy().abs() < 1e-2, "{echo:?} then {stopped:?}");
 }
 
-#[test]
-fn an_echo_holds_no_more_than_the_motion_gta_shows_after_taking_the_push_up() {
-    // Arrange: a push gives the parked car its echo; GTA lags the push for two reports, then takes it up with 60% of
-    // its work in the car's motion (its suspension took the rest), and the car swings on: its kinetic energy is gone at
-    // the turn (its spring holds it) and comes back to half on the swing back
-    let (_, parked, c_parked) = scene(Vector3::ZERO, Vector3::ZERO, 0.0);
-    let echo = pushed(&parked, Vector3::new(-233.8, 0.0, 0.0), &c_parked);
+/// The share of `echo`'s energy it holds after each of GTA's `reports` (kinetic energy as a share of it, taken up).
+fn held_after(echo: PushEcho, reports: &[(f32, bool)]) -> Vec<f32> {
     let given = echo.energy();
-    let reports = [(0.0, false), (0.0, false), (0.6 * given, true), (0.3 * given, true), (0.0, true), (0.5 * given, true)];
+    reports.iter().scan(echo, |e, &(kinetic, taken_up)| {
+        *e = e.seen(kinetic * given, taken_up);
+        Some(e.energy() / given)
+    }).collect()
+}
+
+fn parked_car_pushed() -> PushEcho {
+    let (_, parked, c_parked) = scene(Vector3::ZERO, Vector3::ZERO, 0.0);
+    pushed(&parked, Vector3::new(-233.8, 0.0, 0.0), &c_parked)
+}
+
+#[test]
+fn an_echo_drains_to_each_peak_of_the_motion_gta_shows() {
+    // Arrange: GTA takes the push up at once with 60% of its work in the car's motion (its suspension took the rest);
+    // the car swings on, its kinetic energy gone at each turn (its spring holds it) and smaller at each peak as the
+    // suspension damps it
+    let reports = [(0.6, true), (0.3, true), (0.0, true), (0.5, true), (0.2, true), (0.0, true)];
 
     // Act
-    let held: Vec<f32> = reports.iter().scan(echo, |e, &(kinetic, taken_up)| {
-        *e = e.seen(kinetic, taken_up);
-        Some(e.energy() / given)
-    }).collect();
+    let held = held_after(parked_car_pushed(), &reports);
+
+    // Assert: each peak, once past, is all it still holds
+    let expected = [1.0, 0.6, 0.6, 0.6, 0.5, 0.5];
+    assert!(held.iter().zip(expected).all(|(h, e)| (h - e).abs() < 1e-4), "{held:?}");
+}
+
+#[test]
+fn an_echo_gta_took_up_late_waits_for_a_peak_it_was_shown() {
+    // Arrange: the solve carried the car through its first swing (GTA had not taken the push up), so the first report
+    // after is half-way down that swing, not its peak; the swing back peaks at 90%
+    let reports = [(0.9, false), (0.5, false), (0.2, true), (0.05, true), (0.4, true), (0.9, true), (0.7, true)];
+
+    // Act
+    let held = held_after(parked_car_pushed(), &reports);
 
     // Assert
-    let expected = [1.0, 1.0, 0.6, 0.6, 0.6, 0.6];
+    let expected = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.9];
     assert!(held.iter().zip(expected).all(|(h, e)| (h - e).abs() < 1e-4), "{held:?}");
+}
+
+#[test]
+fn an_echo_of_a_car_gta_shows_at_rest_is_gone() {
+    // Arrange: GTA took the push up late and then reports the car still
+    let reports = [(0.0, false), (0.0, true), (0.0, true)];
+
+    // Act
+    let held = held_after(parked_car_pushed(), &reports);
+
+    // Assert
+    assert_eq!(held, [1.0, 1.0, 0.0]);
 }
 
 // exchange_bound: what a rider of 200 kg can have given a host body in one 1/60 s solve. Skate space: +y up.
