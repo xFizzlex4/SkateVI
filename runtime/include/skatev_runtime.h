@@ -846,3 +846,18 @@ static_assert(offsetof(SvBoardPose, entity) == 16);
 static_assert(offsetof(SvBoardPose, world) == 80);
 using SvGetBoardPoseFn = std::uint32_t(__cdecl*)(const void*, SvBoardPose*);
 
+// Optional trick-display spins (sv_get_air_spin): the skater's air spin as Skate's scorer counts it
+// (multiples of 180), positive frontside, negative backside, 0 none.
+struct SvAirSpin {
+    std::int32_t degrees;          // the air in progress (0 on the ground)
+    std::uint32_t in_air;          // 1 while the scorer's air collector runs
+    std::int32_t raw_sign;         // rotation about up before stance (+1 counterclockwise from above): diagnostics
+    std::uint32_t air_serial;      // airs started so far (a new air changes it, even one the host never saw)
+    std::int32_t last_degrees;     // the last finished air's spin, counted at its end
+    std::uint32_t announce_serial; // trick announces so far (repeats of the same trick count)
+    std::uint32_t announce_air;    // the air serial the latest announce happened in (0: on the ground)
+    std::uint32_t reserved;
+};
+static_assert(sizeof(SvAirSpin) == 32);
+static_assert(offsetof(SvAirSpin, announce_air) == 24);
+using SvGetAirSpinFn = std::uint32_t(__cdecl*)(const void*, SvAirSpin*);

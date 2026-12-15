@@ -737,6 +737,64 @@ pub unsafe extern "C" fn sv_get_score_state(rt: *const c_void, out: *mut SvScore
     })
 }
 
+/// Trick display spins (optional export): the current or last air's skater spin.
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+pub struct SvAirSpin {
+    /// The air in progress: multiples of 180 the scorer counts (its air metric), positive frontside, negative
+    /// backside, 0 none (0 on the ground).
+    pub degrees: i32,
+    /// 1 while the scorer's air collector runs (the spin is still counting).
+    pub in_air: u32,
+    /// The rotation's sign about up (+1 counterclockwise from above), before stance: for diagnostics.
+    pub raw_sign: i32,
+    /// Airs started so far (changes when a new air begins, even one too short for the host to see).
+    pub air_serial: u32,
+    /// The last finished air's spin as counted at its end (same sign rule as `degrees`).
+    pub last_degrees: i32,
+    /// Trick announces so far (a repeat of the same trick counts too).
+    pub announce_serial: u32,
+    /// The air serial the latest announce happened in (0: announced on the ground).
+    pub announce_air: u32,
+    pub reserved: u32,
+}
+
+/// Frontside or backside: for a regular skater rolling forward the chest faces right of travel and turns toward it
+/// counterclockwise (from above); goofy, switch and fakie each mirror that.
+fn frontside(raw_sign: i32, natural_stance: u32, switch: bool, fakie: bool) -> i32 {
+    let mut s = raw_sign;
+    for flip in [natural_stance == 1, switch, fakie] {
+        if flip {
+            s = -s;
+        }
+    }
+    s
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sv_get_air_spin(rt: *const c_void, out: *mut SvAirSpin) -> u32 {
+    guard(0, || {
+        let (Some(rt), Some(out)) = (unsafe { runtime(rt) }, unsafe { out.as_mut() }) else {
+            return 0;
+        };
+        let shared = rt.shared.lock().unwrap();
+        let v = &shared.snapshot.score;
+        let fs = frontside(v.spin_sign, v.natural_stance, v.switch, v.fakie);
+        let last = frontside(v.last_air_sign, v.natural_stance, v.switch, v.fakie);
+        *out = SvAirSpin {
+            degrees: if v.in_air { fs * v.spin_half_turns.max(0) * 180 } else { 0 },
+            in_air: v.in_air as u32,
+            raw_sign: if v.in_air { v.spin_sign } else { v.last_air_sign },
+            air_serial: v.air_serial,
+            last_degrees: last * v.last_air_half_turns.max(0) * 180,
+            announce_serial: v.announce_serial,
+            announce_air: v.announce_air,
+            reserved: 0,
+        };
+        1
+    })
+}
+
 /// Selects the GTA character that wears Skate's pose (or Skate's own skater).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sv_set_character(rt: *mut c_void, character: *const SvCharacter) -> u32 {
@@ -2207,6 +2265,8 @@ mod tests {
     #[test]
     fn abi_layout_matches_header() {
         assert_eq!(size_of::<SvBoardPose>(), 528);
+        assert_eq!(size_of::<SvAirSpin>(), 32);
+        assert_eq!(offset_of!(SvAirSpin, announce_air), 24);
         // Contact exchange (header static_asserts).
         assert_eq!(size_of::<SvDynamicBody>(), 152);
         assert_eq!(offset_of!(SvDynamicBody, linear_velocity), 104);
@@ -2274,6 +2334,36 @@ mod tests {
         assert_eq!(offset_of!(SvHostTri, b), 12);
         assert_eq!(offset_of!(SvHostTri, c), 24);
         assert_eq!(offset_of!(SvHostTri, material), 36);
+    }
+
+    #[test]
+    fn spin_direction_follows_stance() {
+        // regular, forward: counterclockwise = frontside; each of goofy / switch / fakie mirrors it
+        assert_eq!(frontside(1, 0, false, false), 1);
+        assert_eq!(frontside(1, 1, false, false), -1);
+        assert_eq!(frontside(1, 0, true, false), -1);
+        assert_eq!(frontside(1, 0, false, true), -1);
+        assert_eq!(frontside(-1, 1, true, false), -1);
+        assert_eq!(frontside(0, 1, true, true), 0);
+    }
+
+    #[test]
+    fn spin_direction_agrees_with_the_trick_names() {
+        // Arrange: the trick display names a fakie nose pop "Switch" and a switch-fakie trick by the natural stance
+        // (trick_names_core.hpp), so FS / BS must read the same as in those stances, for regular and goofy alike.
+        for natural in [0u32, 1] {
+            for raw in [1i32, -1] {
+                // Act
+                let fakie_natural_feet = frontside(raw, natural, false, true);
+                let switch_forward = frontside(raw, natural, true, false);
+                let switch_fakie = frontside(raw, natural, true, true);
+                let natural_forward = frontside(raw, natural, false, false);
+                // Assert
+                assert_eq!(fakie_natural_feet, switch_forward, "natural {natural}, raw {raw}");
+                assert_eq!(switch_fakie, natural_forward, "natural {natural}, raw {raw}");
+                assert_eq!(natural_forward, if natural == 0 { raw } else { -raw });
+            }
+        }
     }
 
     #[test]

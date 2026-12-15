@@ -291,6 +291,7 @@ impl Session {
     /// SkateV: Skate's scoring publication for the host HUD (read-only).
     pub fn score(&self) -> crate::scoring_runtime::View {
         let mut v = self.skater.scoring.view();
+        v.natural_stance = self.natural_stance().0; // FS / BS of the spin depend on it
         v
     }
     /// SkateV: the physical deck body (Skate world space): position and
