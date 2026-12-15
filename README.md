@@ -115,7 +115,7 @@ Every button, the park editor and the settings worth changing: **[CONTROLS.md](C
 | Clothes, hair or hats stay in the standing pose while the body skates | Not fixed yet. Skate menu (**LB** + **D-pad right**) > Settings > "Hide hat / props" may help with hats |
 | After you stop skating you are frozen, or walk through things | Start skating and stop again (**LB** + **D-pad left** twice) |
 | You fall through the ground | Rare. You are put back on the last safe spot by yourself |
-| The phone won't open | It is blocked while **LB** is held, while the card is up, and for 2 seconds after you stop skating. Let go of LB and of **D-pad up**, wait, try again |
+| The phone won't open | After you stop skating, the game's controls stay off until you let go of **LB** and the D-pad. Let go of both, then press **D-pad up** |
 | Pushing or braking doesn't work | You are holding **LB** (with it, face buttons are boosts and gun mode), or the skate menu is open. Let go of LB / close the menu |
 | Can't find Boards / Teleport | They are in the skate menu: **LB** + **D-pad right** |
 | Some boards in the Jokes and Weapons groups don't appear | Pick one from the Boards group |
