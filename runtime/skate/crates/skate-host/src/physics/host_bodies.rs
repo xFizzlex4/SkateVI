@@ -1,4 +1,4 @@
-// Modified by xdyujx for GTA VI (vise-skate), 2026-12-09: SK8V overlay patch 0053 (SKATEV_HULK host contacts); 2026-12-13: struck carry-over for every movable host body (props, vehicles), not only characters; 2026-12-13: ground support for props (they rest on the static world in the solve); 2026-12-14: support with the prop's own volumes (task 8), its mesh box in the entity's own frame (HostBody::shape_orientation, support_box; task 8 fix round); 2026-12-14: support only for props the rider reaches this tick or the solve carries (gravity and the floor on every carried tick; held at GTA's height where no static floor is in reach), none for a non-finite pose; 2026-12-14: each proxy's reported impulse bounded by what the rider brought to it (ContactEpisodes: his parts' approach where they touch, a contact begun without closing a placement credited the weights only; the ground resists no more of a push than was reported; pushes bounded to nothing not reported); the two-body bound with the body's ground, a host-driven impact a hit, a proxy reported nothing not struck. Apache-2.0, see runtime/NOTICE.
+// Modified by xdyujx for GTA VI (vise-skate), 2026-12-09: SK8V overlay patch 0053 (SKATEV_HULK host contacts); 2026-12-13: struck carry-over for every movable host body (props, vehicles), not only characters; 2026-12-13: ground support for props (they rest on the static world in the solve); 2026-12-14: support with the prop's own volumes (task 8), its mesh box in the entity's own frame (HostBody::shape_orientation, support_box; task 8 fix round); 2026-12-14: support only for props the rider reaches this tick or the solve carries (gravity and the floor on every carried tick; held at GTA's height where no static floor is in reach), none for a non-finite pose; 2026-12-14: each proxy's reported impulse bounded by what the rider brought to it (ContactEpisodes: his parts' approach where they touch, a contact begun without closing a placement credited the weights only; the ground resists no more of a push than was reported; pushes bounded to nothing not reported); the two-body bound with the body's ground, a host-driven impact a hit, a proxy reported nothing not struck; the pushes told to the host per body (PushEcho), its motion within them no strike. Apache-2.0, see runtime/NOTICE.
 //! SkateV contact exchange with a foreign host's moving entities (GTA
 //! vehicles and props). Shared contacts, separate physics owners: each nearby
 //! host entity joins the board/skater solve as an attached proxy body carrying
@@ -16,7 +16,7 @@ use skate_core::{
         collision::WorldContactSettings,
         contact::RetailContactMaterial,
         contact_solver::RetailContactJacobian,
-        host_impact::{Approach, ContactEpisodes, Exchange, approach_speed, closing_explains, followed_by_skater, ground_after_bound, point_velocity},
+        host_impact::{Approach, ContactEpisodes, Exchange, PushEcho, approach_speed, closing_explains, followed_by_skater, ground_after_bound, point_velocity},
         rigid_body::{RetailQuaternion, world_inverse_inertia},
         world_contact::ContactPrimitive,
     },
@@ -164,6 +164,10 @@ pub(crate) struct Proxies {
     pub near: Vec<bool>,
     /// The rider's contacts with host bodies across solves (`collect`).
     pub episodes: ContactEpisodes,
+    /// Per movable body (tag): the energy the pushes the host was told to apply to it added since it last rested
+    /// (`PushEcho`). Its own motion within what that energy allows may be those pushes coming back (a parked car
+    /// rocking on its suspension), not a strike.
+    pub echo: std::collections::HashMap<u32, PushEcho>,
     /// Test builds only (`Session::set_host_support`): no ground support.
     #[cfg(feature = "test-hooks")]
     pub unsupported: bool,
@@ -304,6 +308,12 @@ impl Proxies {
         // the host now reports immovable (held, or no mass) never moved: GTA
         // kept it in place (a fixture until uprooted), so its carry ends at once.
         let inputs = &self.inputs;
+        // A body at rest has given back all its pushes (it is asleep: no motion is reported at all).
+        self.echo.retain(|tag, _| {
+            inputs.iter().find(|h| h.tag == *tag).is_some_and(|h| {
+                h.inverse_mass.is_finite() && h.inverse_mass > 0.0 && (h.linear_velocity != [0.0; 3] || h.angular_velocity != [0.0; 3])
+            })
+        });
         self.struck.retain(|tag, s| {
             let Some(h) = inputs.iter().find(|h| h.tag == *tag) else { return false };
             if !(h.inverse_mass.is_finite() && h.inverse_mass > 0.0) {
@@ -399,8 +409,10 @@ impl Proxies {
             .iter()
             .map(|h| Vector3::new(h.linear_velocity[0], h.linear_velocity[1], h.linear_velocity[2]))
             .collect();
+        let echo: Vec<PushEcho> = self.inputs.iter().map(|h| self.echo.get(&h.tag).copied().unwrap_or_default()).collect();
+        let before_impacts = self.bodies.clone();
         let impacts = skate_core::physics::host_impact::resolve(
-            &mut self.bodies, self.base, &both_ways, &own, contacts, rider, carried, skeleton_parts, dt,
+            &mut self.bodies, self.base, &both_ways, &own, &echo, contacts, rider, carried, skeleton_parts, dt,
         );
         for impact in &impacts {
             self.approach[impact.proxy].struck = true;
@@ -416,6 +428,9 @@ impl Proxies {
                 impulse: impact.impulse_on_host,
                 no_reply,
             });
+            let point = Vector3::new(impact.point[0], impact.point[1], impact.point[2]);
+            let impulse = Vector3::new(impact.impulse_on_host[0], impact.impulse_on_host[1], impact.impulse_on_host[2]);
+            self.note_push(impact.proxy, impulse, point, before_impacts[impact.proxy]);
             self.strike(impact.proxy);
             let group = self.inputs[impact.proxy].collision_group;
             self.impact_reports.extend(impact.reports.iter().map(|r| {
@@ -690,6 +705,18 @@ impl Proxies {
 
     /// Records the velocity the solve's pushes gave a movable host body the
     /// host applies them to (not a `no_reply` one).
+    /// The host is told to apply `impulse` at `point` to proxy `proxy` (`body` as the push meets it, moving as the solve
+    /// carries it): its echo grows by the energy the push adds.
+    /// A body the host never applies pushes to (`no_reply`) has none.
+    fn note_push(&mut self, proxy: usize, impulse: Vector3, point: Vector3, body: BodySnapshot) {
+        let h = &self.inputs[proxy];
+        if h.no_reply || !(h.inverse_mass.is_finite() && h.inverse_mass > 0.0) {
+            return;
+        }
+        let echo = self.echo.entry(h.tag).or_default();
+        *echo = echo.with(impulse, point, &body);
+    }
+
     fn strike(&mut self, proxy: usize) {
         let h = &self.inputs[proxy];
         let b = &self.bodies[proxy];
@@ -847,6 +874,18 @@ impl Proxies {
             k += 1;
             keep
         });
+        for i in start..self.impulses.len() {
+            let HostImpulse { tag, point, impulse, .. } = self.impulses[i];
+            let Some(proxy) = self.inputs.iter().position(|h| h.tag == tag) else { continue };
+            // the row's point is in the host's frame: its lever arm from the pose the host reports; met at the velocity
+            // it had going into the solve
+            let mut at_host = self.bodies[proxy];
+            at_host.rates.position = sub(at_host.rates.position, self.offset(tag));
+            if let Some(v) = self.presolve.get(proxy) {
+                at_host.rates.linear_velocity = *v;
+            }
+            self.note_push(proxy, Vector3::new(impulse[0], impulse[1], impulse[2]), Vector3::new(point[0], point[1], point[2]), at_host);
+        }
         // The rows' pushes move a struck movable body in the solve as well.
         // Linear only, as for characters: the proxy has no ground under it in
         // this solve, so the spin an off-centre push gives a free body is not

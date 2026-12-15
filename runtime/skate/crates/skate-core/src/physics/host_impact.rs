@@ -1,4 +1,4 @@
-// Modified by xdyujx for GTA VI (vise-skate), 2026-12-13: a proxy strikes by the host's own motion (`own`), not the solve's carry of it; 2026-12-14: exchange_bound, begins_placed; the approach at the contact points and an overlap deeper than it explains (Approach), the body's own weight, ContactEpisodes; the two-body reduced mass and the body's ground in exchange_bound, a host-driven impact a hit, ground_after_bound; a hit's collision once across its solves (ContactEpisodes). Apache-2.0, see runtime/NOTICE.
+// Modified by xdyujx for GTA VI (vise-skate), 2026-12-13: a proxy strikes by the host's own motion (`own`), not the solve's carry of it; 2026-12-14: exchange_bound, begins_placed; the approach at the contact points and an overlap deeper than it explains (Approach), the body's own weight, ContactEpisodes; the two-body reduced mass and the body's ground in exchange_bound, a host-driven impact a hit, ground_after_bound; a hit's collision once across its solves (ContactEpisodes); a body's motion its pushes explain (PushEcho) no strike. Apache-2.0, see runtime/NOTICE.
 //! SkateV: impacts driven by a foreign host's moving bodies (GTA vehicles and
 //! props joining the board/skater solve as attached proxies, skate-host
 //! `host_bodies`), resolved before the shared solve as a two-body rigid
@@ -100,6 +100,39 @@ pub struct HostImpact {
     pub reports: Vec<SkeletonContactReport>,
 }
 
+/// The energy (J) the rider's recent pushes added to a host body. A body sprung on its ground (a car on its
+/// suspension) gives back no more than it was given, so its motion toward the rider within the speed that energy
+/// allows (`at`) may be his pushes returning, not its host driving it. A push against a body's motion (stopping a car
+/// driven into him) takes energy out and stores none.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PushEcho {
+    energy: f32,
+}
+
+impl PushEcho {
+    /// With one more push: `impulse` (N s) at world `point` on `body`, moving as its rates say before the push.
+    pub fn with(self, impulse: Vector3, point: Vector3, body: &BodySnapshot) -> Self {
+        let inverse_mass = body.inertia.inverse_mass as f64;
+        if !(inverse_mass > 0.0 && inverse_mass.is_finite()) {
+            return self;
+        }
+        let (j, r) = (v(impulse), sub(v(point), v(body.rates.position)));
+        let before = add(v(body.rates.linear_velocity), cross(v(body.rates.angular_velocity), r));
+        let turn = cross(r, j);
+        let added = dot(j, before) + 0.5 * (dot(j, j) * inverse_mass + dot(turn, mul(&rows(body.rates.world_inverse_inertia), turn)));
+        PushEcho { energy: self.energy + added.max(0.0) as f32 }
+    }
+
+    /// The fastest a point at `offset` from `body`'s centre can move with that energy: all of it in the motion that
+    /// point's speed takes least of (|v + w x r| <= sqrt(2 E (1/m + |r|^2 / I_min))).
+    fn at(&self, offset: V, body: &BodySnapshot) -> f64 {
+        let t = body.inertia.inverse_tensor;
+        let turning = [t.x, t.y, t.z].into_iter().filter(|i| i.is_finite()).fold(0.0f32, f32::max) as f64;
+        let inverse_mass = body.inertia.inverse_mass as f64;
+        (2.0 * self.energy as f64 * (inverse_mass + dot(offset, offset) * turning)).max(0.0).sqrt()
+    }
+}
+
 /// `proxies`: the host bodies of this solve, Attached(`proxy_base` + i) in
 /// the contacts. `rider`: every physical board part followed by the
 /// `skeleton_parts` skeleton bodies (Attached(part) in the contacts).
@@ -111,11 +144,14 @@ pub struct HostImpact {
 /// out of the floor); only the host's own motion into a contact makes it a
 /// host-driven impact (a rider landing on a resting crate was
 /// resolved as the crate ramming him, off a 2 mm/s ground residual).
+/// `echo[i]`: what of proxy i's own motion the rider's recent pushes on it
+/// explain (none: nothing).
 pub fn resolve(
     proxies: &mut [BodySnapshot],
     proxy_base: usize,
     both_ways: &[bool],
     own: &[Vector3],
+    echo: &[PushEcho],
     contacts: &[BoardCollision],
     rider: &mut [&mut BodySnapshot],
     carried: &mut [BodySnapshot],
@@ -202,7 +238,8 @@ pub fn resolve(
             let rider_point = add(velocity, cross(spin, sub(pa, com)));
             let closing = dot(sub(host, rider_point), n);
             let separation = dot(sub(pa, pb), n);
-            let hit = both_ways.get(proxy).copied().unwrap_or(false) || dot(driven, n) > 0.0;
+            let returning = echo.get(proxy).map_or(0.0, |e| e.at(sub(pb, x), &body));
+            let hit = both_ways.get(proxy).copied().unwrap_or(false) || dot(driven, n) > returning;
             if !(hit && closing > 0.0 && separation <= closing * dt as f64) {
                 continue;
             }

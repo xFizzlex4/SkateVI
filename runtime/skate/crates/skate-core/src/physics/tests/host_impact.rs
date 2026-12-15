@@ -1,4 +1,4 @@
-// Modified by xdyujx for GTA VI (vise-skate), 2026-12-14: exchange_bound and begins_placed checks; approach at the contact point, overlap deeper than its closing, the body's own weight, ContactEpisodes; the two-body bound, the body's ground, host-driven impacts as hits, one collision across a contact's solves. Apache-2.0, see runtime/NOTICE.
+// Modified by xdyujx for GTA VI (vise-skate), 2026-12-14: exchange_bound and begins_placed checks; approach at the contact point, overlap deeper than its closing, the body's own weight, ContactEpisodes; the two-body bound, the body's ground, host-driven impacts as hits, one collision across a contact's solves, a pushed body's echo. Apache-2.0, see runtime/NOTICE.
 use super::*;
 use crate::physics::{
     contact::RetailContactInput,
@@ -63,7 +63,7 @@ fn scene(rider: Vector3, host: Vector3, gap: f32) -> (BodySnapshot, BodySnapshot
 fn a_car_striking_the_rider_carries_the_whole_assembly() {
     let (mut part, car, contact) = scene(Vector3::ZERO, Vector3::new(10.0, 0.0, 0.0), 0.05);
     let mut cars = [car];
-    let impacts = resolve(&mut cars, 1, &[], &[], &[contact], &mut [&mut part], &mut [], 1, 1.0 / 60.0);
+    let impacts = resolve(&mut cars, 1, &[], &[], &[], &[contact], &mut [&mut part], &mut [], 1, 1.0 / 60.0);
     assert_eq!(impacts.len(), 1);
     // Perfectly inelastic through the centre of mass: 10 * 1200 / 1280.
     let v = part.rates.linear_velocity;
@@ -83,7 +83,7 @@ fn an_off_centre_hit_also_spins_the_assembly() {
     contact.contact.position_on_a.y = 1.25;
     contact.contact.position_on_b.y = 1.25;
     let mut cars = [car];
-    let impacts = resolve(&mut cars, 1, &[], &[], &[contact], &mut [&mut part], &mut [], 1, 1.0 / 60.0);
+    let impacts = resolve(&mut cars, 1, &[], &[], &[], &[contact], &mut [&mut part], &mut [], 1, 1.0 / 60.0);
     assert_eq!(impacts.len(), 1);
     // A push along +x above the centre turns the body about -z.
     assert!(part.rates.angular_velocity.z < -1.0, "{:?}", part.rates.angular_velocity);
@@ -99,13 +99,13 @@ fn an_off_centre_hit_also_spins_the_assembly() {
 fn sliding_parked_and_distant_bodies_are_left_to_the_solve() {
     // Moving along the face: no motion into the contact.
     let (mut p, car, c) = scene(Vector3::ZERO, Vector3::new(0.0, 0.0, 10.0), 0.05);
-    assert!(resolve(&mut [car], 1, &[], &[], &[c], &mut [&mut p], &mut [], 1, 1.0 / 60.0).is_empty());
+    assert!(resolve(&mut [car], 1, &[], &[], &[], &[c], &mut [&mut p], &mut [], 1, 1.0 / 60.0).is_empty());
     // A parked car the rider skates into is a wall for the retail solve.
     let (mut p, car, c) = scene(Vector3::new(-10.0, 0.0, 0.0), Vector3::ZERO, 0.05);
-    assert!(resolve(&mut [car], 1, &[], &[], &[c], &mut [&mut p], &mut [], 1, 1.0 / 60.0).is_empty());
+    assert!(resolve(&mut [car], 1, &[], &[], &[], &[c], &mut [&mut p], &mut [], 1, 1.0 / 60.0).is_empty());
     // Closing at 10 m/s but 1 m away: not within this step.
     let (mut p, car, c) = scene(Vector3::ZERO, Vector3::new(10.0, 0.0, 0.0), 1.0);
-    assert!(resolve(&mut [car], 1, &[], &[], &[c], &mut [&mut p], &mut [], 1, 1.0 / 60.0).is_empty());
+    assert!(resolve(&mut [car], 1, &[], &[], &[], &[c], &mut [&mut p], &mut [], 1, 1.0 / 60.0).is_empty());
     assert_eq!(p.rates.linear_velocity, Vector3::ZERO);
 }
 
@@ -115,13 +115,13 @@ fn a_rider_skating_into_a_both_ways_body_strikes_it_whole() {
     // both end at 10 * 80 / 1280 m/s along the rider's motion.
     let (mut p, body, c) = scene(Vector3::new(-10.0, 0.0, 0.0), Vector3::ZERO, 0.05);
     let mut bodies = [body];
-    let impacts = resolve(&mut bodies, 1, &[true], &[], &[c], &mut [&mut p], &mut [], 1, 1.0 / 60.0);
+    let impacts = resolve(&mut bodies, 1, &[true], &[], &[], &[c], &mut [&mut p], &mut [], 1, 1.0 / 60.0);
     assert_eq!(impacts.len(), 1);
     assert!((p.rates.linear_velocity.x + 0.625).abs() < 1e-3, "{:?}", p.rates.linear_velocity);
     assert!((bodies[0].rates.linear_velocity.x + 0.625).abs() < 1e-3, "{:?}", bodies[0].rates.linear_velocity);
     // Without the mark it stays a wall for the retail solve.
     let (mut p, body, c) = scene(Vector3::new(-10.0, 0.0, 0.0), Vector3::ZERO, 0.05);
-    assert!(resolve(&mut [body], 1, &[false], &[], &[c], &mut [&mut p], &mut [], 1, 1.0 / 60.0).is_empty());
+    assert!(resolve(&mut [body], 1, &[false], &[], &[], &[c], &mut [&mut p], &mut [], 1, 1.0 / 60.0).is_empty());
 }
 
 #[test]
@@ -133,13 +133,47 @@ fn only_the_hosts_own_motion_strikes() {
     let (mut unreported, carried, c_unreported) = scene(Vector3::new(-4.0, 0.0, 0.0), Vector3::new(0.002, 0.0, 0.0), 0.0);
     let (mut standing, driven, c_driven) = scene(Vector3::ZERO, Vector3::new(10.0, 0.0, 0.0), 0.05);
 
-    let reported_at_rest = resolve(&mut [resting], 1, &[false], &[Vector3::ZERO], &[c_landing], &mut [&mut landing], &mut [], 1, 1.0 / 60.0);
-    let no_report = resolve(&mut [carried], 1, &[false], &[], &[c_unreported], &mut [&mut unreported], &mut [], 1, 1.0 / 60.0);
-    let driving = resolve(&mut [driven], 1, &[false], &[Vector3::new(10.0, 0.0, 0.0)], &[c_driven], &mut [&mut standing], &mut [], 1, 1.0 / 60.0);
+    let reported_at_rest = resolve(&mut [resting], 1, &[false], &[Vector3::ZERO], &[], &[c_landing], &mut [&mut landing], &mut [], 1, 1.0 / 60.0);
+    let no_report = resolve(&mut [carried], 1, &[false], &[], &[], &[c_unreported], &mut [&mut unreported], &mut [], 1, 1.0 / 60.0);
+    let driving = resolve(&mut [driven], 1, &[false], &[Vector3::new(10.0, 0.0, 0.0)], &[], &[c_driven], &mut [&mut standing], &mut [], 1, 1.0 / 60.0);
 
     assert!(reported_at_rest.is_empty());
     assert_eq!(no_report.len(), 1, "without the host's report the carried velocity counts as its own");
     assert_eq!(driving.len(), 1, "a host driving its body into the rider strikes, carried or not");
+}
+
+#[test]
+fn a_parked_car_rocking_back_from_our_push_is_not_a_strike() {
+    // Arrange: a tick ago the rider pushed the parked 1200 kg car away with 233.8 N s where they touch; on its
+    // suspension it rocks back toward him at the speed that push gave it, while he walks into it at 1 m/s
+    let (_, pushed, c_pushed) = scene(Vector3::ZERO, Vector3::ZERO, 0.0);
+    let echo = PushEcho::default().with(Vector3::new(-233.8, 0.0, 0.0), c_pushed.contact.position_on_b, &pushed);
+    let rebound = Vector3::new(233.8 / 1200.0, 0.0, 0.0);
+    let (mut walking, rocking, c_rocking) = scene(Vector3::new(-1.0, 0.0, 0.0), rebound, 0.0);
+    let (mut standing, driven, c_driven) = scene(Vector3::ZERO, Vector3::new(3.0, 0.0, 0.0), 0.02);
+
+    // Act
+    let rocking_back = resolve(&mut [rocking], 1, &[false], &[rebound], &[echo], &[c_rocking], &mut [&mut walking], &mut [], 1, 1.0 / 60.0);
+    let driven_in = resolve(&mut [driven], 1, &[false], &[Vector3::new(3.0, 0.0, 0.0)], &[echo], &[c_driven], &mut [&mut standing], &mut [], 1, 1.0 / 60.0);
+
+    // Assert
+    assert!(rocking_back.is_empty(), "its rocking back is our push returning: {rocking_back:?}");
+    assert_eq!(driven_in.len(), 1, "a car driven into him faster than our pushes explain still strikes");
+}
+
+#[test]
+fn a_push_that_stopped_a_car_driven_into_him_explains_none_of_its_motion() {
+    // Arrange: the car came at him at 4 m/s and his push stopped it (4800 N s against it); GTA has not taken the push
+    // up and still drives it in at 4 m/s
+    let (_, coming, c_coming) = scene(Vector3::ZERO, Vector3::new(4.0, 0.0, 0.0), 0.0);
+    let echo = PushEcho::default().with(Vector3::new(-4800.0, 0.0, 0.0), c_coming.contact.position_on_b, &coming);
+    let (mut standing, driven, c_driven) = scene(Vector3::ZERO, Vector3::new(4.0, 0.0, 0.0), 0.02);
+
+    // Act
+    let still_driven_in = resolve(&mut [driven], 1, &[false], &[Vector3::new(4.0, 0.0, 0.0)], &[echo], &[c_driven], &mut [&mut standing], &mut [], 1, 1.0 / 60.0);
+
+    // Assert: stopping it stored nothing in it that could come back
+    assert_eq!(still_driven_in.len(), 1, "{echo:?}");
 }
 
 // exchange_bound: what a rider of 200 kg can have given a host body in one 1/60 s solve. Skate space: +y up.
