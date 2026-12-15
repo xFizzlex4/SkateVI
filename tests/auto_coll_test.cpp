@@ -20,8 +20,16 @@ int main() {
     for (uint32_t s : {100u, 103u, 104u, 105u, 200u, 202u, 400u, 405u, 600u, 602u}) CHECK(riding_state(s));
     // walking: wipeouts, biped (incl. LandingOnDeck), sleeping / teleporting, no state, unknown
     for (uint32_t s : {0u, 106u, 300u, 500u, 501u, 502u, 503u, 700u, 701u, 702u}) CHECK(!riding_state(s));
-    // defaults = the old Auto: riding = body cars only + deck (6), walking = body world + deck (3); ped off
-    CHECK(world_mask(true) == 6u && world_mask(false) == 3u);
+    // defaults: riding = body cars only, deck off (4; 0.12.1 user: board deck off while skating), walking = body world
+    // + deck (3); ped off
+    CHECK(world_mask(true) == 4u && world_mask(false) == 3u);
+    // 2026-12-12: Nonspecific (701) is the engine's grind hand-off between rail pieces (skate-host physics/frame.rs runs
+    // grind::advance for it): after a riding state it keeps the riding value (the 2026-12-12 log turned the body and
+    // deck on mid-grind at every hand-off and bailed out of it); from walking / falling it stays what it was.
+    CHECK(mode_after(701, kRide) == kRide);
+    CHECK(mode_after(701, kWalk) == kWalk && mode_after(701, kFall) == kWalk);
+    CHECK(mode_after(403, kRide) == kRide && mode_after(500, kRide) == kWalk && mode_after(300, kRide) == kFall);
+    CHECK(mode_after(700, kRide) == kWalk && mode_after(702, kRide) == kWalk);
     CHECK(!on(kPed, true) && !on(kPed, false));
     CHECK(world_mask(kOn, true) == 3u && world_mask(kCars, false) == 4u && world_mask(kOff, true) == 2u);
     // the skating and walking values are independent

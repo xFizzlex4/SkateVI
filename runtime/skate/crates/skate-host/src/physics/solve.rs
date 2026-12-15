@@ -43,7 +43,8 @@ pub(super) fn advance(
     // shared values. Do not let the second query overwrite the first's rows.
     // SkateV diagnostics: the switched-off volumes skip only the world query.
     let mut board_world_volumes = board_volumes.clone();
-    super::bridge::retain_world_collision(&mut board_world_volumes);
+    // 2026-12-13: a grind keeps the deck and trucks on the world (they rest on the rail).
+    super::bridge::retain_board_world_collision(&mut board_world_volumes, skater.player_state.current().is_grind());
     let mut contacts = physics
         .world
         .query_primitives(&board_world_volumes, physics.query, physics.retention)
@@ -115,6 +116,23 @@ pub(super) fn advance(
     // skater's own material (a person meeting a person).
     let mut launch_contacts = Vec::new();
     let mut near = std::collections::HashSet::new();
+    // SkateV (2026-12-13, perf): the local volumes' bounds once per tick, and one sphere around all of them. A host
+    // part that cannot reach that sphere cannot pass the per-pair test below, so it is skipped before the pairs:
+    // 56 peds of 16 parts each against ~30 local volumes cost ~0.65 ms a tick, near or far. Same pairs, same order.
+    let local: Vec<(&skate_core::physics::board_world::BoardWorldVolume, bevy::math::Vec3, f32)> = board_volumes
+        .iter()
+        .chain(&skeleton_volumes)
+        .map(|a| {
+            let (c, r) = super::network::bounds(a.primitive);
+            (a, c, r)
+        })
+        .collect();
+    let (local_centre, local_radius) = if local.is_empty() {
+        (bevy::math::Vec3::ZERO, -1.0)
+    } else {
+        let c = local.iter().map(|l| l.1).sum::<bevy::math::Vec3>() / local.len() as f32;
+        (c, local.iter().map(|l| l.1.distance(c) + l.2).fold(0.0f32, f32::max))
+    };
     if let Some(material) = skeleton_volumes.first().map(|v| v.material) {
         for (i, h) in physics.host_bodies.inputs.iter().enumerate() {
             // The proxy body carries the solve's own motion of a struck character.
@@ -128,6 +146,10 @@ pub(super) fn advance(
             for &primitive in &h.volumes {
                 let primitive = super::network::translated(primitive, offset);
                 let (bc, br) = super::network::bounds(primitive);
+                // conservative: |bc - a| <= ar + br + 0.05 implies this (10 mm slack for rounding)
+                if !(bc.distance(local_centre) <= local_radius + br + 0.06) {
+                    continue;
+                }
                 let r = bc - bevy::math::Vec3::from_array(x);
                 let point = bevy::math::Vec3::from_array(v) + bevy::math::Vec3::from_array(w).cross(r);
                 let b = skate_core::physics::board_world::BoardWorldVolume {
@@ -138,8 +160,7 @@ pub(super) fn advance(
                 };
                 let launch = h.collision_group == super::host_bodies::CHARACTER_GROUP
                     && super::host_bodies::launch_mode();
-                for a in board_volumes.iter().chain(&skeleton_volumes) {
-                    let (ac, ar) = super::network::bounds(a.primitive);
+                for &(a, ac, ar) in &local {
                     if ac.distance_squared(bc) <= (ar + br + 0.05).powi(2) {
                         if launch {
                             assembly_contacts::append_pair(&mut launch_contacts, a, &b);

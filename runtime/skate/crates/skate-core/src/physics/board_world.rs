@@ -6,6 +6,7 @@
 mod broadphase;
 mod query_index;
 mod dynamic_queries;
+mod normal_prefilter;
 pub mod query_metadata;
 use crate::math::Vector3;
 use broadphase::{conservative_bounds, primitive_bounds};
@@ -18,7 +19,7 @@ use super::{
     },
     board_runtime::BoardRuntime,
     board_step::{BoardCollision, CollisionBody},
-    collision::{Sphere, Triangle, WorldContactSettings},
+    collision::{Sphere, Triangle, TriangleFeature, WorldContactSettings},
     contact::{RetailContactInput, RetailContactMaterial, combine_contact_materials},
     triangle_query::{TriangleLineHit, triangle_segment},
     world_contact::{
@@ -106,6 +107,32 @@ pub struct BoardWorldVolume {
     pub material: RetailContactMaterial,
 }
 
+/// Consecutive dynamic triangles per filter run (`BoardWorld::dynamic_chunks`).
+const DYNAMIC_CHUNK: usize = 8;
+
+/// Union bounds of each run of `n` consecutive `bounds` (n >= 1). Min / max by comparison, so the unbounded stand-in
+/// of a non-finite triangle makes its run unbounded (always tested), as the triangle itself is.
+fn chunk_bounds(bounds: &[Bounds], n: usize) -> Vec<(usize, usize, Bounds)> {
+    let n = n.max(1);
+    bounds
+        .chunks(n)
+        .enumerate()
+        .map(|(k, run)| {
+            let mut u = run[0];
+            for b in &run[1..] {
+                u.min = Vector3::new(u.min.x.min(b.min.x), u.min.y.min(b.min.y), u.min.z.min(b.min.z));
+                u.max = Vector3::new(u.max.x.max(b.max.x), u.max.y.max(b.max.y), u.max.z.max(b.max.z));
+            }
+            (k * n, k * n + run.len(), u)
+        })
+        .collect()
+}
+
+/// The triangle indices of the runs `keep` accepts, in order.
+fn chunk_indices<'a>(chunks: &'a [(usize, usize, Bounds)], keep: impl Fn(Bounds) -> bool + 'a) -> impl Iterator<Item = usize> + 'a {
+    chunks.iter().filter(move |c| keep(c.2)).flat_map(|c| c.0..c.1)
+}
+
 /// World geometry remains in supplied order. Each query reuses output storage;
 /// the returned contacts are valid until the next mutable call.
 pub struct BoardWorld {
@@ -121,6 +148,17 @@ pub struct BoardWorld {
     // SkateV: host-supplied moving geometry, queried after the static world.
     dynamic: Vec<WorldTriangle>,
     dynamic_bounds: Vec<Bounds>,
+    /// SkateV 2026-12-13: runs of `dynamic_chunk` consecutive dynamic triangles with their union bounds. Queries skip a
+    /// run whose union misses them, then test its triangles one by one as before: same candidates, same order (every
+    /// triangle's bounds lie in its run's union), without testing every moving triangle in every query.
+    dynamic_chunks: Vec<(usize, usize, Bounds)>,
+    dynamic_chunk: usize,
+    /// SkateV 2026-12-13: seam filters get only the walkable candidates within a wheelbase of each contact
+    /// (`seam_candidates`); false = every candidate, as before (tests compare the two).
+    seam_prefilter: bool,
+    /// SkateV 2026-12-13: pairs the narrow phase would reject by separation along a face normal or box axis skip it
+    /// (`normal_prefilter`); false = every pair, as before (tests compare the two).
+    normal_prefilter: bool,
     dynamic_mesh: Option<query_metadata::QueryMesh>,
     dynamic_surfaces: Vec<u16>,
     // Host entity per dynamic triangle. Kept apart from the triangle tag,
@@ -134,6 +172,9 @@ pub struct BoardWorld {
     /// SkateV (`query_dynamic_primitives`): the query skips static triangles.
     skip_static: bool,
 }
+
+/// SkateV: largest gap (metres, along the contact normal) a dynamic contact may have and still count as a hit.
+const HIT_TOUCH: f32 = 0.02;
 
 impl BoardWorld {
     pub fn new(triangles: Vec<WorldTriangle>) -> Self {
@@ -178,6 +219,10 @@ impl BoardWorld {
             contacts: Vec::new(),
             dynamic: Vec::new(),
             dynamic_bounds: Vec::new(),
+            dynamic_chunks: Vec::new(),
+            dynamic_chunk: DYNAMIC_CHUNK,
+            seam_prefilter: true,
+            normal_prefilter: true,
             dynamic_mesh: None,
             dynamic_surfaces: Vec::new(),
             dynamic_entities: Vec::new(),
@@ -234,6 +279,7 @@ impl BoardWorld {
                 })
             })
             .collect();
+        self.dynamic_chunks = chunk_bounds(&self.dynamic_bounds, self.dynamic_chunk);
         self.dynamic = triangles;
         self.dynamic_entities = entities;
         self.dynamic_entities.resize(self.dynamic.len(), 0);
@@ -292,12 +338,9 @@ impl BoardWorld {
         let mut nearest: Option<WorldLineHit> = None;
         let reach = radius + 1e-3;
         let segment = Bounds::from_points([start, end]).map(|b| b.expanded(reach));
-        let moving = self
-            .dynamic
-            .iter()
-            .zip(&self.dynamic_bounds)
-            .filter(|(_, b)| segment.is_some_and(|s| s.overlaps(**b)))
-            .map(|(t, _)| t);
+        let moving = chunk_indices(&self.dynamic_chunks, move |u| segment.is_some_and(|s| s.overlaps(u)))
+            .filter(|&i| segment.is_some_and(|s| s.overlaps(self.dynamic_bounds[i])))
+            .map(|i| &self.dynamic[i]);
         for entry in self
             .line_candidates(start, end, radius)
             .map(|(_, e)| e)
@@ -399,17 +442,53 @@ impl BoardWorld {
         let triangles = &self.triangles;
         let triangle_bounds = &self.triangle_bounds;
         let imported_floor_seams = self.imported_floor_seams;
+        // The seam filters below scan their candidate list up to ~30 times per contact (coplanar_gap_contact walks a
+        // wheelbase in 2.5 cm steps). Each of them only accepts walkable faces (normal y not under
+        // IMPORTED_SEAM_MIN_UP) whose plan bounds hold a probe point within SEAM_REACH of the contact, so they get those
+        // candidates alone, in candidate order: same answers, a fraction of the scanning in dense areas.
+        let prefilter = imported_floor_seams && self.seam_prefilter;
+        let walkable: Vec<usize> = if prefilter {
+            candidates.iter().copied().filter(|&i| !(triangles[i].triangle.feature.normal.y < IMPORTED_SEAM_MIN_UP)).collect()
+        } else {
+            Vec::new()
+        };
+        let mut near_contact: Vec<usize> = Vec::new();
+        let projectors: Vec<normal_prefilter::Projector> = if self.normal_prefilter && (!candidates.is_empty() || !self.dynamic.is_empty()) {
+            volumes.iter().map(|v| normal_prefilter::Projector::new(v.primitive)).collect()
+        } else {
+            Vec::new()
+        };
+        // The union of the volumes' pair bounds (None when one has none or a non-finite one: it meets every triangle).
+        // A triangle missing it misses every volume's bounds, so the pair test below would skip it for each volume.
+        let pair_union = volume_bounds.iter().copied().collect::<Option<Vec<Bounds>>>().and_then(|b| {
+            let finite = |v: Vector3| v.x.is_finite() && v.y.is_finite() && v.z.is_finite();
+            if !b.iter().all(|x| finite(x.min) && finite(x.max)) {
+                return None;
+            }
+            let mut u = *b.first()?;
+            for x in &b[1..] {
+                u.min = Vector3::new(u.min.x.min(x.min.x), u.min.y.min(x.min.y), u.min.z.min(x.min.z));
+                u.max = Vector3::new(u.max.x.max(x.max.x), u.max.y.max(x.max.y), u.max.z.max(x.max.z));
+            }
+            Some(u)
+        });
         let output = &mut self.contacts;
         let mut publish = |records: &[ContactRecord]| {
             output.extend(records.iter().map(collision_from_record));
         };
         for &index in &candidates {
+            if pair_union.is_some_and(|u| !triangle_bounds[index].overlaps(u)) {
+                continue;
+            }
             let entry = &triangles[index];
-            for (volume, volume_bounds) in volumes.iter().zip(&volume_bounds) {
+            for (v, (volume, volume_bounds)) in volumes.iter().zip(&volume_bounds).enumerate() {
                 // Canonical metadata selects clusters, not narrow-phase validity.
                 // Apply the same conservative pair bounds to unindexed worlds:
                 // the recovered predictor assumes a nearby triangle candidate.
                 if volume_bounds.is_some_and(|b| !self.triangle_bounds[index].overlaps(b)) {
+                    continue;
+                }
+                if projectors.get(v).is_some_and(|p| normal_prefilter::separated(p, volume.linear_velocity, &entry.triangle, query)) {
                     continue;
                 }
                 let Some(manifold) = primitive_triangle_world_contacts(
@@ -422,21 +501,27 @@ impl BoardWorld {
                 };
                 let material = combine_contact_materials(volume.material, entry.material);
                 for pair in &manifold.points[..manifold.count] {
+                    let candidates: &[usize] = if prefilter {
+                        seam_candidates(&walkable, pair.b, triangle_bounds[index], triangle_bounds, &mut near_contact);
+                        &near_contact
+                    } else {
+                        &candidates
+                    };
                     let internal = imported_floor_seams
                         && imported_internal_floor_edge(
                             index,
                             entry,
                             pair.b,
                             manifold.normal,
-                            &candidates,
+                            candidates,
                             triangles,
                             triangle_bounds,
                         );
                     let gap = imported_floor_seams
                         && !internal
-                        && (coplanar_gap_contact(entry, pair.b, manifold.normal, &candidates, triangles, triangle_bounds)
-                            || stacked_sheet_lip(pair.b, manifold.normal, &candidates, triangles, triangle_bounds)
-                            || wheel_scale_step(volume.body, pair.a, pair.b, manifold.normal, &candidates, triangles, triangle_bounds)
+                        && (coplanar_gap_contact(entry, pair.b, manifold.normal, candidates, triangles, triangle_bounds)
+                            || stacked_sheet_lip(pair.b, manifold.normal, candidates, triangles, triangle_bounds)
+                            || wheel_scale_step(volume.body, pair.a, pair.b, manifold.normal, candidates, triangles, triangle_bounds)
                             || deck_clears_face(volume.body, pair.a, manifold.normal, volume.linear_velocity, &entry.triangle.vertices));
                     let internal = internal || gap;
                     // SkateV diagnostic (HOST replays only): SKATEV_CONTACT_TRACE=1
@@ -480,13 +565,15 @@ impl BoardWorld {
         }
         // SkateV: moving host geometry, after every static candidate.
         let dynamic_hits = &mut self.dynamic_hits;
-        for ((entry, entry_bounds), &entity) in self
-            .dynamic
-            .iter()
-            .zip(&self.dynamic_bounds)
-            .zip(&self.dynamic_entities)
-        {
-            for (volume, volume_bounds) in volumes.iter().zip(&volume_bounds) {
+        let mut dynamic_groups = DynamicGroups::default();
+        // a run is skipped only when every volume has bounds and misses its union (the per-triangle test below
+        // would skip each of its triangles for each volume)
+        let runs = chunk_indices(&self.dynamic_chunks, |u| {
+            !volume_bounds.iter().all(|b| b.is_some_and(|b| !u.overlaps(b)))
+        });
+        for i in runs {
+            let (entry, entry_bounds, &entity) = (&self.dynamic[i], &self.dynamic_bounds[i], &self.dynamic_entities[i]);
+            for (v, (volume, volume_bounds)) in volumes.iter().zip(&volume_bounds).enumerate() {
                 if volume_bounds.is_some_and(|b| !entry_bounds.overlaps(b)) {
                     continue;
                 }
@@ -499,6 +586,30 @@ impl BoardWorld {
                     ),
                     None => volume.linear_velocity,
                 };
+                // SkateV 2026-12-13: host triangles are two-sided, but the query's predictive range (one frame of
+                // approach, world_separation_limit) counts only motion against the face normal: a fast volume
+                // behind the face (a mirrored prop, the underside of a thin sign or roof) got the padding alone and
+                // could pass through in one step. The velocity only feeds that range, so it is mirrored across the
+                // face for a volume behind a two-sided triangle: its approach is measured toward the side it is on.
+                let relative = match primitive_bounds(volume.primitive) {
+                    Some(b) if entry.triangle.feature.flags & TriangleFeature::ONE_SIDED == 0 => {
+                        let n = entry.triangle.feature.normal;
+                        let p = entry.triangle.vertices[0];
+                        let c = Vector3::new((b.min.x + b.max.x) * 0.5, (b.min.y + b.max.y) * 0.5, (b.min.z + b.max.z) * 0.5);
+                        // the shape's own centre (its padded query bounds can be unbounded); NaN compares false
+                        if dot3(n, Vector3::new(c.x - p.x, c.y - p.y, c.z - p.z)) < 0.0 {
+                            let k = 2.0 * dot3(n, relative);
+                            Vector3::new(relative.x - k * n.x, relative.y - k * n.y, relative.z - k * n.z)
+                        } else {
+                            relative
+                        }
+                    }
+                    _ => relative,
+                };
+                // the same exact pre-test as the static pairs, with the velocity the query gets
+                if projectors.get(v).is_some_and(|p| normal_prefilter::separated(p, relative, &entry.triangle, query)) {
+                    continue;
+                }
                 let Some(manifold) = primitive_triangle_world_contacts(
                     volume.primitive,
                     entry.triangle,
@@ -507,7 +618,14 @@ impl BoardWorld {
                 ) else {
                     continue;
                 };
-                if manifold.count > 0 && !dynamic_hits.iter().any(|h| h.0 == entity) {
+                // SkateV (2026-12-13, user: props react while clearly not touched): the query makes contacts up to
+                // the one-frame approach (+ padding, at most 0.55 m) ahead, for the solver; a hit (reactions, knocks)
+                // is only a contact whose gap along the normal (B toward A) is at most HIT_TOUCH
+                let touching = manifold.points[..manifold.count].iter().any(|p| {
+                    (p.a.x - p.b.x) * manifold.normal.x + (p.a.y - p.b.y) * manifold.normal.y + (p.a.z - p.b.z) * manifold.normal.z
+                        <= HIT_TOUCH
+                });
+                if touching && !dynamic_hits.iter().any(|h| h.0 == entity) {
                     dynamic_hits.push((entity, manifold.points[0].b, manifold.normal));
                 }
                 let material = combine_contact_materials(volume.material, entry.material);
@@ -521,19 +639,32 @@ impl BoardWorld {
                         dynamic_friction: material.dynamic_friction,
                         tag: entry.tag,
                     };
-                    let Some(slot) = self.buffer.allocate(&mut publish) else {
-                        self.buffer.flush(&mut publish);
-                        return &self.contacts;
-                    };
                     let mut record = retention_record(volume.body, contact);
                     if let Some((body, _)) = mapped {
                         record[7] = body.contact_id();
                     }
-                    self.buffer.records[slot] = record;
-                    if self.buffer.last_is_duplicate() {
-                        self.buffer.count -= 1;
-                    }
+                    dynamic_groups.add(v, entity, entry.triangle.feature.normal, query.volume_padding, record);
                 }
+            }
+        }
+        // SkateV 2026-12-13: a moving host mesh is finely tessellated next to the static world (a 1.5k-triangle prop:
+        // a body part resting on it touched dozens of its triangles), and each touched triangle gave its own points:
+        // 400-1900 contacts a tick against ~20 elsewhere, and the solver ran 5-25x slower (30-50 ms steps in game
+        // while the rider lay on or stood against one). Each volume's points on one entity, per facing of the mesh
+        // (the triangle's face normal turned toward the contact normal: host triangles are two-sided; facings within
+        // DYNAMIC_GROUP_COS), are cut to the retail 4-point manifold (deepest, farthest, widest, fourth:
+        // select_contact_points), ranked by each point's own gap. Near face contacts (normal along the facing, gap
+        // within the volume padding) and the rest (edge / vertex points of the small triangles around, the predictive
+        // halo) are cut separately, so the halo's far-apart points never take the support slots of a resting body:
+        // at most 8 per volume, entity and facing. Each kept record keeps its own normal.
+        for record in dynamic_groups.reduced() {
+            let Some(slot) = self.buffer.allocate(&mut publish) else {
+                self.buffer.flush(&mut publish);
+                return &self.contacts;
+            };
+            self.buffer.records[slot] = record;
+            if self.buffer.last_is_duplicate() {
+                self.buffer.count -= 1;
             }
         }
         self.buffer.flush(&mut publish);
@@ -563,9 +694,96 @@ impl BoardWorld {
     }
 }
 
+/// SkateV 2026-12-13: one volume's contacts on one moving entity whose triangles face within this cosine (~25 degrees)
+/// share one reduced manifold; a corner or edge the body part touches keeps a manifold per face.
+const DYNAMIC_GROUP_COS: f32 = 0.9;
+
+fn dot3(a: Vector3, b: Vector3) -> f32 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+/// SkateV 2026-12-13: moving host geometry's contact records grouped per (volume, entity, facing, near face or halo),
+/// in first-seen order, each with its gap along its own normal, for the reduction in `query_primitives`.
+#[derive(Default)]
+struct DynamicGroups {
+    groups: Vec<DynamicGroup>,
+}
+
+struct DynamicGroup {
+    volume: usize,
+    entity: u32,
+    /// the face normal turned toward the contacts (B to A)
+    facing: Vector3,
+    near: bool,
+    records: Vec<(ContactRecord, f32)>,
+}
+
+impl DynamicGroups {
+    fn add(&mut self, volume: usize, entity: u32, face: Vector3, padding: f32, record: ContactRecord) {
+        let at = |o: usize| Vector3::new(f32::from_bits(record[o]), f32::from_bits(record[o + 1]), f32::from_bits(record[o + 2]));
+        let (a, b, n) = (at(0), at(4), at(8));
+        let gap = dot3(n, Vector3::new(a.x - b.x, a.y - b.y, a.z - b.z));
+        // two-sided host triangles: a volume behind the face gets contact normals against the winding
+        let facing = if dot3(face, n) < 0.0 { Vector3::new(-face.x, -face.y, -face.z) } else { face };
+        let near = dot3(n, facing) > DYNAMIC_GROUP_COS && gap <= padding.max(0.0);
+        let same = |g: &&mut DynamicGroup| {
+            g.volume == volume && g.entity == entity && g.near == near && dot3(g.facing, facing) > DYNAMIC_GROUP_COS
+        };
+        match self.groups.iter_mut().find(same) {
+            Some(g) => g.records.push((record, gap)),
+            None => self.groups.push(DynamicGroup { volume, entity, facing, near, records: vec![(record, gap)] }),
+        }
+    }
+
+    /// Each group's records, cut to at most 4 by the retail point selection on their own gaps, in candidate order.
+    fn reduced(self) -> impl Iterator<Item = ContactRecord> {
+        self.groups.into_iter().flat_map(|g| {
+            if g.records.len() <= 4 {
+                return g.records.into_iter().map(|(r, _)| r).collect::<Vec<_>>();
+            }
+            let f = g.facing;
+            let a: Vec<[f32; 3]> =
+                g.records.iter().map(|(r, _)| [f32::from_bits(r[0]), f32::from_bits(r[1]), f32::from_bits(r[2])]).collect();
+            // B placed along the facing at each point's own gap, so the selection's depth dot(facing, a - b) is that gap
+            let b: Vec<[f32; 3]> = a
+                .iter()
+                .zip(&g.records)
+                .map(|(p, (_, gap))| [p[0] - f.x * gap, p[1] - f.y * gap, p[2] - f.z * gap])
+                .collect();
+            let mut pick = [0u32; 4];
+            let n = super::world_contact::select_contact_points(&a, &b, [f.x, f.y, f.z], &mut pick);
+            let mut keep: Vec<usize> = pick[..n].iter().map(|&i| i as usize).filter(|&i| i < g.records.len()).collect();
+            keep.sort_unstable();
+            keep.dedup();
+            keep.into_iter().map(|i| g.records[i].0).collect()
+        })
+    }
+}
+
 /// Up component of a walkable face for SkateV's imported seam filter
 /// (cos 25.8 degrees, the curb-bevel walkable top limit in skatev-runtime).
 const IMPORTED_SEAM_MIN_UP: f32 = 0.9;
+
+/// How far from a contact (plan distance) the seam filters probe: coplanar_gap_contact walks one wheelbase (rounded up
+/// to its 2.5 cm step) away from the contact; the other probes reach 3 cm. 10 cm spare.
+const SEAM_REACH: f32 = RETAIL_DECK_MID_LENGTH + RETAIL_TRUCK_Z_POSITION_FRONT + RETAIL_TRUCK_Z_POSITION_BACK + 0.1;
+
+/// The `walkable` candidates whose plan bounds reach the seam filters' probe region, in order, into `out`. Every probe
+/// rejects a face whose plan bounds (+1 mm) miss its point, and every probe point lies within SEAM_REACH of the contact
+/// or is a corner of the source triangle (`walkable_above` in imported_internal_floor_edge), so the region is the
+/// contact square united with the source's bounds (+2 mm): the filters see every face they could accept. Non-finite
+/// values make the region unbounded (every face kept).
+fn seam_candidates(walkable: &[usize], contact: Vector3, source: Bounds, bounds: &[Bounds], out: &mut Vec<usize>) {
+    out.clear();
+    let r = SEAM_REACH;
+    let (x0, x1) = ((contact.x - r).min(source.min.x - 0.002), (contact.x + r).max(source.max.x + 0.002));
+    let (z0, z1) = ((contact.z - r).min(source.min.z - 0.002), (contact.z + r).max(source.max.z + 0.002));
+    let open = !(x0.is_finite() && x1.is_finite() && z0.is_finite() && z1.is_finite());
+    out.extend(walkable.iter().copied().filter(|&i| {
+        let b = bounds[i];
+        open || !(b.max.x < x0 || b.min.x > x1 || b.max.z < z0 || b.min.z > z1)
+    }));
+}
 
 fn contact_trace_level() -> u8 {
     static LEVEL: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
@@ -629,8 +847,17 @@ fn imported_internal_floor_edge(
     {
         return false;
     }
-    floor_at(probe(-1.), None, None, candidates, triangles, bounds)
-        && floor_at(probe(1.), None, None, candidates, triangles, bounds)
+    // "Both sides" means across the side face: probe along its own horizontal
+    // normal. SkateV 2026-12-13: the probes followed the contact normal, so an
+    // upward contact on a sloped wall top's edge (normal tilted along the
+    // slope) probed along the edge, found the top on both sides and dropped
+    // the support; a board sunk under the one-sided top fell through it.
+    let across = face.x.hypot(face.z);
+    let side = |sign: f32| {
+        Vector3::new(contact.x + sign * 0.005 * face.x / across, contact.y, contact.z + sign * 0.005 * face.z / across)
+    };
+    floor_at(side(-1.), None, None, candidates, triangles, bounds)
+        && floor_at(side(1.), None, None, candidates, triangles, bounds)
 }
 
 /// SkateV near-coplanar gap rule (owner direction 2026-10-02): a seam, crack
@@ -980,3 +1207,11 @@ mod tests;
 #[cfg(test)]
 #[path = "board_world/tests.rs"]
 mod broadphase_tests;
+
+#[cfg(test)]
+#[path = "board_world/narrow_top_tests.rs"]
+mod narrow_top_tests;
+
+#[cfg(test)]
+#[path = "board_world/normal_prefilter_tests.rs"]
+mod normal_prefilter_tests;

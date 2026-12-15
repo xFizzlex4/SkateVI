@@ -26,6 +26,9 @@ namespace {
 
 constexpr uint64_t DISABLE_CONTROL_ACTION = 0xF863094301664992ull;  // i32 pad, u32 action hash, b [vrf, scr]
 constexpr int32_t kPad0 = 0;
+// 2026-12-13: VISE Menu (trainer.cpp, VISE a6a2f58) blocks its controls, INPUT_PHONE among them, on control groups 0
+// and 2; the phone set here follows it (it was group 0 only and GTA's phone still opened after a stop).
+constexpr int32_t kPhoneGroups[] = {0, 2};
 
 // Kept enabled by default: the pause menu and every frontend / menu / cursor action (so pausing and the game's menus
 // work while skating), and vehicle actions (skating stops in a vehicle, so they can't fire; saves ~130 calls a tick).
@@ -259,18 +262,25 @@ void init(const vise_host_api_v1* host, const std::wstring& ini) {
     log_set();
 }
 
+namespace {
+void disable_phone(vise::Host& h, const std::vector<uint32_t>& set) {
+    for (const int32_t g : kPhoneGroups)
+        for (uint32_t a : set) {
+            vise::NativeCall c;
+            c.push_i32(g);
+            c.push_u32(a);
+            c.push_bool(true);
+            h.invoke_native(DISABLE_CONTROL_ACTION, c);
+        }
+}
+}  // namespace
+
 // 2026-12-09: only the phone actions (tick; after skating stops, while d-pad up may still be held).
 void suppress_phone() {
     State& s = S();
     if (!s.enabled || !s.host) return;
     vise::Host h(s.host);
-    for (uint32_t a : s.phone_set) {
-        vise::NativeCall c;
-        c.push_i32(kPad0);
-        c.push_u32(a);
-        c.push_bool(true);
-        h.invoke_native(DISABLE_CONTROL_ACTION, c);
-    }
+    disable_phone(h, s.phone_set);
 }
 
 // 2026-12-09 cardstyle2: only the wheel actions (tick; while the board is out). Not tied to suppress_controls.
@@ -311,6 +321,7 @@ void suppress() {
         const vise_status_t st = h.invoke_native(DISABLE_CONTROL_ACTION, c);
         if (st != VISE_OK) ++failed, last = st;
     }
+    if (!s.menu_passthrough) disable_phone(h, s.phone_set);  // 2026-12-13: the phone on groups 0 and 2 too (VISE Menu)
     QueryPerformanceCounter(&t1);
     s.qpc_sum += static_cast<uint64_t>(t1.QuadPart - t0.QuadPart);
     s.calls += s.set.size();

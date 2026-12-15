@@ -71,6 +71,11 @@ impl Session {
         Ok(self.pose())
     }
 
+    /// SkateV diagnostic: the last grind geometry verdicts, oldest first.
+    pub fn grind_trace(&self) -> Vec<super::GrindTraceFrame> {
+        self.skater.player_input.grind.skatev_trace.iter().copied().collect()
+    }
+
     /// SkateV lifecycle: Skate's state and board possession.
     pub fn lifecycle_view(&self) -> LifecycleView {
         let controller = &self.skater.skateboard_controller.fields;

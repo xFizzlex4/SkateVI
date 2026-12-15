@@ -22,8 +22,14 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
+#include <array>
+#include <condition_variable>
 #include <cstring>
+#include <deque>
 #include <fstream>
+#include <mutex>
+#include <optional>
+#include <thread>
 #include <tuple>
 #include <map>
 #include <set>
@@ -68,7 +74,24 @@ struct State {
     std::unordered_map<uint64_t, std::string> names;     // 2026-12-09 dynobj: names.tsv (generator)
     std::vector<std::string> mover_pats, fixed_pats;     // 2026-12-10 (user): dyn_mover_patterns / dyn_fixed_patterns
     std::unordered_map<uint64_t, unsigned char> tiers;   // 2026-12-10 (user): tier per model key (cached)
-    int loads_left = 0;
+    // 2026-12-12 (user: performance; run3: vehicle template loads 17 ms avg, 38 ms max on the script thread): templates
+    // load on a worker. status() queues a model (kPending); begin_tick() takes the finished ones into `models` (script
+    // thread: `models` is never touched by the worker).
+    struct Loaded {
+        uint64_t key = 0;
+        bool ok = false;
+        Model m;
+        uint32_t us = 0;
+    };
+    struct Loader {
+        std::mutex mu;
+        std::condition_variable cv;
+        std::deque<std::pair<uint64_t, Entry>> todo;
+        std::vector<Loaded> done;
+        bool started = false;
+    };
+    Loader* loader = nullptr;  // never freed (its thread waits for work for the process's life)
+    std::unordered_set<uint64_t> queued;  // script thread: asked, not taken in yet
     uint32_t copied = 0, copy_failed = 0, collisions = 0, loads = 0, load_us_max = 0;
     uint32_t scans = 0, scan_failed = 0, scan_seen = 0;
     LARGE_INTEGER freq{};
@@ -235,15 +258,27 @@ bool parse_svwc(const std::vector<char>& b, std::vector<float>& tris) {
     const uint32_t tiles = u32(12), records = u32(16);
     const size_t base = 20 + static_cast<size_t>(tiles) * 16;
     if (tiles > 4096 || records > 200000 || base + static_cast<size_t>(records) * 40 > b.size()) return false;
-    std::set<std::vector<uint32_t>> seen;
+    struct K9 {
+        std::array<uint32_t, 9> v;
+        bool operator==(const K9& o) const { return v == o.v; }
+    };
+    struct H9 {
+        size_t operator()(const K9& k) const {
+            uint64_t h = 0xCBF29CE484222325ull;
+            for (uint32_t x : k.v) h = (h ^ x) * 0x100000001B3ull;
+            return static_cast<size_t>(h);
+        }
+    };
+    std::unordered_set<K9, H9> seen;  // 2026-12-12: was a std::set of vectors (an allocation per triangle)
+    seen.reserve(records);
     for (uint32_t i = 0; i < records; ++i) {
         float v[9];
         std::memcpy(v, b.data() + base + static_cast<size_t>(i) * 40, sizeof(v));
         bool ok = true;
         for (float x : v) ok = ok && std::isfinite(x) && std::fabs(x) < 1000.0f;
         if (!ok) return false;
-        std::vector<uint32_t> k(9);
-        std::memcpy(k.data(), v, sizeof(v));
+        K9 k;
+        std::memcpy(k.v.data(), v, sizeof(v));
         if (!seen.insert(k).second) continue;  // tile duplicates
         tris.insert(tris.end(), v, v + 9);
     }
@@ -267,11 +302,10 @@ void build_edges(Model& m) {
     }
 }
 
-bool load(uint64_t key, const Entry& e) {
-    State& s = S();
+// Worker-safe: file I/O and parsing only (no natives, no logging, no State but the read-only dir / freq).
+bool load_model(uint64_t key, const Entry& e, const std::wstring& dir, const LARGE_INTEGER& freq, Model& m, uint32_t& us) {
     LARGE_INTEGER t0, t1;
     QueryPerformanceCounter(&t0);
-    Model m;
     m.key = key;
     m.name = e.name;
     m.cls = e.cls;
@@ -279,12 +313,12 @@ bool load(uint64_t key, const Entry& e) {
     m.copied = e.copied;
     for (int k = 0; k < 3; ++k) m.lo[k] = e.lo[k], m.hi[k] = e.hi[k];
     std::vector<char> b;
-    if (!read_file(s.dir + L"\\" + key_name(key, L"svwc"), b)) return false;
+    if (!read_file(dir + L"\\" + key_name(key, L"svwc"), b)) return false;
     const bool raw = parse_svwc(b, m.tris);
     if (raw) m.material = static_cast<uint8_t>(b[20 + static_cast<size_t>(*reinterpret_cast<const uint32_t*>(&b[12])) * 16 + 36]);
     m.n_tris = raw ? static_cast<uint32_t>(m.tris.size() / 9) : e.tris;
     if (raw) build_edges(m);
-    std::ifstream rf(s.dir + L"\\" + key_name(key, L"rails"));
+    std::ifstream rf(dir + L"\\" + key_name(key, L"rails"));
     std::string line;
     while (std::getline(rf, line)) {
         if (line.empty() || line[0] == '#') continue;
@@ -293,16 +327,53 @@ bool load(uint64_t key, const Entry& e) {
             m.rails.push_back(r);
     }
     QueryPerformanceCounter(&t1);
-    const uint32_t us = static_cast<uint32_t>((t1.QuadPart - t0.QuadPart) * 1000000 / (s.freq.QuadPart ? s.freq.QuadPart : 1));
+    us = static_cast<uint32_t>((t1.QuadPart - t0.QuadPart) * 1000000 / (freq.QuadPart ? freq.QuadPart : 1));
+    return true;
+}
+
+void loader_main(State::Loader* L, std::wstring dir, LARGE_INTEGER freq) {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    for (;;) {
+        std::pair<uint64_t, Entry> job;
+        {
+            std::unique_lock<std::mutex> lk(L->mu);
+            L->cv.wait(lk, [&] { return !L->todo.empty(); });
+            job = std::move(L->todo.front());
+            L->todo.pop_front();
+        }
+        State::Loaded r;
+        r.key = job.first;
+        try {
+            r.ok = load_model(job.first, job.second, dir, freq, r.m, r.us);
+        } catch (...) {
+            r.ok = false;
+        }
+        std::lock_guard<std::mutex> lk(L->mu);
+        L->done.push_back(std::move(r));
+    }
+}
+
+// Script thread: a finished load goes into `models` (logged here).
+void install(State::Loaded& r) {
+    State& s = S();
+    s.queued.erase(r.key);
+    const auto e = s.index.find(r.key);
+    if (!r.ok) {
+        s.failed.insert(r.key);
+        BLOGW("model %016llX %s: listed in index.tsv but its .svwc is unreadable: box", static_cast<unsigned long long>(r.key),
+              e != s.index.end() ? e->second.name.c_str() : "?");
+        return;
+    }
+    Model& m = r.m;
+    const uint32_t us = r.us;
     s.load_us_max = std::max(s.load_us_max, us);
     ++s.loads;
     BLOGI("model %016llX %s (%s): exact template, source cache\\bounds (fragment bound), %u -> %u triangles, %zu rails, "
           "%zu view edges, bbox (%.2f %.2f %.2f) (%.2f %.2f %.2f), runtime file %s, loaded in %u us",
-          static_cast<unsigned long long>(key), m.name.c_str(), m.cls == kVehicle ? "vehicle" : m.cls == kProp ? "prop" : "object",
+          static_cast<unsigned long long>(r.key), m.name.c_str(), m.cls == kVehicle ? "vehicle" : m.cls == kProp ? "prop" : "object",
           m.tris_before, m.n_tris, m.rails.size(), m.edges.size() / 6, m.lo[0], m.lo[1], m.lo[2], m.hi[0], m.hi[1], m.hi[2],
           m.copied ? "in place" : "MISSING (box)", us);
-    s.models.emplace(key, std::move(m));
-    return true;
+    s.models.emplace(r.key, std::move(m));
 }
 
 bool nat(uint64_t hash, vise::NativeCall& c, const char* what) {
@@ -370,6 +441,10 @@ void init(const vise_host_api_v1* host, const std::wstring& ini) {
     c.still_ms = std::clamp(static_cast<int>(ini_num(ini, "bnd_rails_still_ms", 1000)), 0, 30000);
     c.still_speed = std::clamp(static_cast<float>(ini_num(ini, "bnd_rails_still_speed", 0.15)), 0.01f, 5.0f);
     c.rails_radius = std::clamp(static_cast<float>(ini_num(ini, "bnd_rails_radius", 30)), 5.0f, 100.0f);
+    c.rails_vehicle_still_ms = std::clamp(static_cast<int>(ini_num(ini, "bnd_rails_vehicle_still_ms", 10000)), 0, 600000);
+    c.rails_cache_max = std::clamp(static_cast<int>(ini_num(ini, "bnd_rails_cache_max", 2048)), 64, 100000);
+    c.rails_confirm_m = std::clamp(static_cast<float>(ini_num(ini, "bnd_rails_confirm_m", 12)), 2.0f, 50.0f);
+    c.rails_gone_ms = std::clamp(static_cast<int>(ini_num(ini, "bnd_rails_gone_ms", 3000)), 500, 60000);
     c.rail_width = std::clamp(static_cast<float>(ini_num(ini, "bnd_rail_width", 0.05)), 0.01f, 0.5f);
     c.view = ini_num(ini, "bnd_view", 1) != 0;
     c.view_max_lines = std::clamp(static_cast<int>(ini_num(ini, "bnd_view_max_lines", 30000)), 0, 50000);
@@ -445,7 +520,16 @@ void init(const vise_host_api_v1* host, const std::wstring& ini) {
 
 const Cfg& cfg() { return S().cfg; }
 
-void begin_tick() { S().loads_left = 3; }
+void begin_tick() {
+    State& s = S();
+    if (!s.loader || s.queued.empty()) return;
+    std::vector<State::Loaded> got;
+    {
+        std::lock_guard<std::mutex> lk(s.loader->mu);
+        got.swap(s.loader->done);
+    }
+    for (State::Loaded& r : got) install(r);
+}
 
 bool listed(uint64_t key, uint8_t* cls) {
     const State& s = S();
@@ -461,15 +545,18 @@ Status status(uint64_t key) {
     if (auto it = s.models.find(key); it != s.models.end()) return it->second.copied && !it->second.rejected ? kReady : kNone;
     auto e = s.index.find(key);
     if (e == s.index.end() || s.failed.count(key)) return kNone;
-    if (s.loads_left <= 0) return kPending;
-    --s.loads_left;
-    if (!load(key, e->second)) {
-        s.failed.insert(key);
-        BLOGW("model %016llX %s: listed in index.tsv but its .svwc is unreadable: box", static_cast<unsigned long long>(key),
-              e->second.name.c_str());
-        return kNone;
+    // 2026-12-12: loaded on the worker; ready from a later tick
+    if (!s.queued.insert(key).second) return kPending;
+    if (!s.loader) {
+        s.loader = new State::Loader();
+        std::thread(loader_main, s.loader, s.dir, s.freq).detach();
     }
-    return s.models[key].copied ? kReady : kNone;
+    {
+        std::lock_guard<std::mutex> lk(s.loader->mu);
+        s.loader->todo.emplace_back(key, e->second);
+    }
+    s.loader->cv.notify_one();
+    return kPending;
 }
 
 const std::wstring& dir() { return S().dir; }
@@ -523,10 +610,10 @@ bool note_dims(uint64_t key, const float lo[3], const float hi[3]) {
     return !m->rejected;
 }
 
-bool scan_objects(const vise::Vec3& at, float radius, int max, std::vector<Obj>& out, int* count_out) {
+bool scan_begin(const vise::Vec3& at, float radius, int max, ScanJob& j) {
     State& s = S();
+    j = ScanJob{};
     ++s.scans;
-    if (count_out) *count_out = -1;
     vise::NativeCall c;
     c.push_i32(1);
     if (!nat(nh::CREATE_ITEMSET, c, "CREATE_ITEMSET")) return ++s.scan_failed, false;
@@ -542,20 +629,43 @@ bool scan_objects(const vise::Vec3& at, float radius, int max, std::vector<Obj>&
         return ++s.scan_failed, false;
     }
     if (!v.return_bool(0)) return ++s.scan_failed, false;
+    j.set = set;
+    j.active = true;
+    j.at = at;
+    j.radius = radius;
+    j.max = max;
     vise::NativeCall q;
     q.push_vec3(at);
     q.push_f32(radius);
     q.push_u64(set);
     q.push_i32(3);
-    const int count = nat(nh::GET_ENTITIES_NEAR_POINT, q, "_GET_ENTITIES_NEAR_POINT") ? q.return_i32(0) : -1;
-    if (count_out) *count_out = count;
-    bool ok = count >= 0;
-    for (int i = 0; i < std::min(count, 256) && static_cast<int>(out.size()) < max; ++i) {
+    j.count = nat(nh::GET_ENTITIES_NEAR_POINT, q, "_GET_ENTITIES_NEAR_POINT") ? q.return_i32(0) : -1;
+    j.ok = j.count >= 0;
+    if (!j.ok) {
+        scan_abort(j);
+        return ++s.scan_failed, false;
+    }
+    return true;
+}
+
+void scan_abort(ScanJob& j) {
+    if (!j.active) return;
+    vise::NativeCall d;
+    d.push_u64(j.set);
+    nat(nh::DESTROY_ITEMSET, d, "DESTROY_ITEMSET");
+    j.active = false;
+}
+
+int scan_step(ScanJob& j, int budget, std::vector<Obj>& out) {
+    State& s = S();
+    if (!j.active) return -1;
+    const int last = std::min(j.count, 256);
+    for (int n = 0; n < budget && j.i < last && j.produced < j.max; ++n, ++j.i) {
         vise::NativeCall it;
-        it.push_i32(i);
-        it.push_u64(set);
+        it.push_i32(j.i);
+        it.push_u64(j.set);
         if (!nat(nh::GET_INDEXED_ITEM_IN_ITEMSET, it, "GET_INDEXED_ITEM_IN_ITEMSET")) {
-            ok = false;
+            j.ok = false;
             break;
         }
         const uint64_t item = it.return_u64(0);
@@ -592,16 +702,28 @@ bool scan_objects(const vise::Vec3& at, float radius, int max, std::vector<Obj>&
                                                                                  : vise::Vec3{NAN, NAN, NAN};
         if (!std::isfinite(p.x + p.y + p.z)) continue;
         out.push_back({h, model, p, is_marked, extra});
+        ++j.produced;
     }
-    vise::NativeCall d;
-    d.push_u64(set);
-    nat(nh::DESTROY_ITEMSET, d, "DESTROY_ITEMSET");
+    if (!j.ok) {
+        scan_abort(j);
+        ++s.scan_failed;
+        return -1;
+    }
+    if (j.i < last && j.produced < j.max) return 0;
+    scan_abort(j);
     if (s.scans == 1 || (s.scans % 120) == 0)
-        BLOGI("object scan %u at (%.1f, %.1f, %.1f) r %.1f m: %d entities, %zu become bodies (prop template or marked; "
+        BLOGI("object scan %u at (%.1f, %.1f, %.1f) r %.1f m: %d entities, %d become bodies (prop template or marked; "
               "%u scans failed so far)",
-              s.scans, at.x, at.y, at.z, radius, count, out.size(), s.scan_failed);
-    if (!ok) ++s.scan_failed;
-    return ok;
+              s.scans, j.at.x, j.at.y, j.at.z, j.radius, j.count, j.produced, s.scan_failed);
+    return 1;
+}
+
+bool scan_objects(const vise::Vec3& at, float radius, int max, std::vector<Obj>& out, int* count_out) {
+    ScanJob j;
+    const bool begun = scan_begin(at, radius, max, j);
+    if (count_out) *count_out = begun ? j.count : -1;
+    if (!begun) return false;
+    return scan_step(j, 1 << 30, out) == 1;
 }
 
 // ---- 2026-12-09 dynobj ------------------------------------------------------------------------------------------

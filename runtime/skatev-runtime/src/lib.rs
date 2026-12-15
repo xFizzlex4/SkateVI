@@ -15,6 +15,7 @@
 pub mod coords;
 pub mod board_pose;
 pub mod curbs;
+pub mod tiles;
 pub mod dynamic;
 pub mod ped;
 pub mod ped_bodies;
@@ -25,7 +26,19 @@ pub mod skin;
 mod worker;
 mod crash;
 #[cfg(test)]
+mod bake_tests;
+#[cfg(test)]
 mod boost_tests;
+#[cfg(test)]
+mod step_bench_tests;
+#[cfg(test)]
+mod park_bench_tests;
+#[cfg(test)]
+mod build_threads_tests;
+#[cfg(test)]
+mod grind_rail_tests;
+#[cfg(test)]
+mod deck_ground_tests;
 pub mod world;
 pub mod live;
 pub mod static_bounds;
@@ -38,6 +51,8 @@ pub mod ground_at;
 pub mod grid;
 pub mod plies;
 pub mod reuse;
+pub mod overlay;
+pub mod diag;
 #[cfg(windows)]
 mod private_heap;
 /// All runtime allocations use a private heap (no lock shared with GTA).
@@ -492,6 +507,9 @@ pub unsafe extern "C" fn sv_create(info: *const SvCreateInfo) -> *mut c_void {
         };
         let log_path = unsafe { path_arg(info.log_path_utf8) };
         crash::install(log_path.as_deref());
+        if let Some(d) = log_path.as_deref().and_then(|p| p.parent()) {
+            diag::set_dir(d);
+        }
         let log = file_logger(log_path);
         log(&format!(
             "SkateVRuntime ABI {SKATEV_ABI_VERSION}, Skate source {SKATE_SOURCE}"
@@ -1057,6 +1075,8 @@ pub struct SvLifecycleState {
     pub last_activate_ms: f32,
     /// Centre of the installed collision working set (GTA space).
     pub collision_center: SvVec3,
+    /// 2026-12-13: the physics is held until collision around the skater installs (far teleport).
+    pub loading: u32,
 }
 
 /// Lifecycle: the GTA player's position while Skate is inactive. The first
@@ -1319,21 +1339,87 @@ pub unsafe extern "C" fn sv_set_host_world(
     })
 }
 
+/// 2026-12-13 rail layer: one clearance volume (`SvRailVol` in the header).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct SvRailVol {
+    pub planes: [[f32; 4]; 6],
+    pub lo: [f32; 3],
+    pub hi: [f32; 3],
+    pub rail: u32,
+}
+
+/// 2026-12-13 rail layer: the host's rails (`SvRailSet` in the header).
+#[repr(C)]
+pub struct SvRailSet {
+    pub size: u32,
+    pub generation: u32,
+    pub strips: *const SvHostTri,
+    pub strip_count: u32,
+    pub vols: *const SvRailVol,
+    pub vol_count: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<SvRailVol>() == 124 && std::mem::size_of::<SvRailSet>() == 40);
+
+/// Most strip triangles / volumes one `sv_set_host_rails` call takes.
+const HOST_RAILS_MAX: u32 = 1 << 18;
+
+/// 2026-12-13 rail layer (optional export): the host's emitted rails, apart from its static set (`overlay.rs`).
+/// Copied here, on the caller's thread. Returns 1 when queued.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sv_set_host_rails(rt: *mut c_void, set: *const SvRailSet) -> u32 {
+    guard(0, || {
+        let Some(rt) = (unsafe { runtime(rt) }) else { return 0 };
+        let Some(set) = (unsafe { set.as_ref() }) else { return 0 };
+        if (set.size as usize) < std::mem::size_of::<SvRailSet>() || set.strip_count > HOST_RAILS_MAX || set.vol_count > HOST_RAILS_MAX {
+            return 0;
+        }
+        let strips: &[SvHostTri] =
+            if set.strips.is_null() || set.strip_count == 0 { &[] } else { unsafe { std::slice::from_raw_parts(set.strips, set.strip_count as usize) } };
+        let vols: &[SvRailVol] = if set.vols.is_null() || set.vol_count == 0 { &[] } else { unsafe { std::slice::from_raw_parts(set.vols, set.vol_count as usize) } };
+        let arr = |v: SvVec3| [v.x, v.y, v.z];
+        let strips = strips
+            .iter()
+            .map(|t| ([arr(t.a), arr(t.b), arr(t.c)], (t.material & 0xFF) as u8))
+            .filter(|(t, _)| t.iter().flatten().all(|f| f.is_finite()))
+            .collect();
+        let vols = vols
+            .iter()
+            .filter(|v| v.planes.iter().flatten().chain(&v.lo).chain(&v.hi).all(|f| f.is_finite()))
+            .map(|v| overlay::Vol { planes: v.planes, lo: Vec3::from_array(v.lo), hi: Vec3::from_array(v.hi), rail: v.rail })
+            .collect();
+        let set = overlay::RailSet::new(set.generation, strips, vols);
+        rt.jobs.send(Job::HostRails(Arc::new(set))).is_ok() as u32
+    })
+}
+
 fn host_world(src: &[SvHostTri], center: SvVec3, generation: u32) -> world::HostWorld {
     let arr = |v: SvVec3| [v.x, v.y, v.z];
     let (mut tris, mut tile, mut mover) = (Vec::with_capacity(src.len()), Vec::with_capacity(src.len()), Vec::with_capacity(src.len()));
+    let mut clipped = Vec::with_capacity(src.len());
     for t in src {
         let tri = svwc::Tri { v: [arr(t.a), arr(t.b), arr(t.c)], material: (t.material & 0xFF) as u8 };
         if tri.v.iter().flatten().all(|f| f.is_finite()) {
             tris.push(tri);
             tile.push(t.material & 0x8000_0000 != 0);
             mover.push(t.material & 0x4000_0000 != 0);
+            clipped.push(t.material & 0x2000_0000 != 0);
         }
     }
     // material bit 31: a world-cache tile triangle (the plugin sets it only with live_static_bounds=on); bit 30: a
-    // still mover's static copy (2026-12-11 bridge-static)
+    // still mover's static copy (2026-12-11 bridge-static); bit 29: a tile piece cut by the rail clearance (2026-12-12)
+    // 2026-12-13 tiles mode: the world-cache cells present (by each tile triangle's box corner, as reuse::seed_cell)
+    // (only in tiles mode: one entry per tile triangle, 300-400k, sorted on the send thread each push)
+    let mut cells: Vec<(i32, i32)> = if static_bounds::mode() == "tiles" {
+        tris.iter().zip(&tile).filter(|(_, t)| **t).map(|(t, _)| world::tri_cell(&t.v)).collect()
+    } else {
+        Vec::new()
+    };
+    cells.sort_unstable();
+    cells.dedup();
     let any = |v: Vec<bool>| if v.iter().any(|&b| b) { v } else { Vec::new() };
-    world::HostWorld { center: Vec3::new(center.x, center.y, center.z), generation, tris, tile: any(tile), mover: any(mover) }
+    world::HostWorld { center: Vec3::new(center.x, center.y, center.z), generation, tris, tile: any(tile), mover: any(mover), clipped: any(clipped), cells }
 }
 
 /// GTA handle of the vehicle being skitched, 0 when none (ABI 8 optional
@@ -1619,6 +1705,7 @@ pub unsafe extern "C" fn sv_lifecycle_get_state(
             last_prepare_ms: l.last_prepare_ms,
             last_activate_ms: l.last_activate_ms,
             collision_center: v3(l.collision_centre),
+            loading: u32::from(l.loading),
         };
         1
     })
@@ -1663,10 +1750,11 @@ mod lifecycle_abi_tests {
         assert_eq!(size_of::<SvLifecycleTrack>(), 24);
         assert_eq!(offset_of!(SvLifecycleTrack, position), 8);
         assert_eq!(offset_of!(SvLifecycleTrack, heading_degrees), 20);
-        assert_eq!(size_of::<SvLifecycleState>(), 56);
+        assert_eq!(size_of::<SvLifecycleState>(), 60);
         assert_eq!(offset_of!(SvLifecycleState, skate_state), 20);
         assert_eq!(offset_of!(SvLifecycleState, last_prepare_ms), 36);
         assert_eq!(offset_of!(SvLifecycleState, collision_center), 44);
+        assert_eq!(offset_of!(SvLifecycleState, loading), 56);
         assert_eq!(lifecycle::Phase::Released as u32, LIFECYCLE_RELEASED);
     }
 

@@ -503,3 +503,336 @@ fn scene_line_candidates_include_moving_geometry_and_skip_far_ones() {
         .collect();
     assert_eq!(hits, vec![2]);
 }
+
+// SkateV 2026-12-13: the dynamic segment is filtered by chunks of consecutive triangles (union bounds) before the
+// per-triangle tests. Chunk size 1 is the old per-triangle filter: every query must give the same answer, in order.
+#[test]
+fn dynamic_chunks_match_the_per_triangle_filter() {
+    // 300 scattered moving triangles in shuffled order (wide chunk unions), several near the queries
+    let mut moving = Vec::new();
+    let mut entities = Vec::new();
+    for i in 0..300u32 {
+        let k = (i * 97) % 300;
+        let (x, z) = ((k % 20) as f32 * 1.5 - 15., (k / 20) as f32 * 1.5 - 11.);
+        let y = ((k * 7) % 5) as f32 * 0.1;
+        let mut t = WorldTriangle::from_vertices(
+            [Vector3::new(x, y, z), Vector3::new(x, y + 0.05 * (k % 3) as f32, z + 1.2), Vector3::new(x + 1.2, y, z)],
+            material(),
+            k,
+            0xe0,
+            [1.; 3],
+            0.,
+        )
+        .unwrap();
+        t.tag = 100 + k;
+        moving.push(t);
+        entities.push(1 + k / 4);
+    }
+    let make = |chunk: usize| {
+        let mut w = annotated(vec![face(60., 1, 0.)]);
+        w.dynamic_chunk = chunk;
+        w.set_dynamic(moving.clone(), entities.clone());
+        w
+    };
+    let (mut one, mut many) = (make(1), make(8));
+    let (mut lines, mut touched) = (0, 0);
+    for i in 0..40 {
+        let (x, z) = (i as f32 * 0.77 - 15., (i * 13 % 40) as f32 * 0.55 - 11.);
+        let (a, b) = (Vector3::new(x, 2., z), Vector3::new(x + 0.3, -1., z + 0.2));
+        for r in [0., 0.1] {
+            let (p, q) = (one.query_swept_line(a, b, r).unwrap(), many.query_swept_line(a, b, r).unwrap());
+            assert_eq!(p.map(|h| (h.geometry.fraction, h.tag)), q.map(|h| (h.geometry.fraction, h.tag)), "line {i} r {r}");
+            lines += p.is_some() as usize;
+            let c1: Vec<_> = one.scene_line_candidates(a, b, r).map(|(k, _)| k).collect();
+            let c8: Vec<_> = many.scene_line_candidates(a, b, r).map(|(k, _)| k).collect();
+            assert_eq!(c1, c8, "candidates {i}");
+        }
+        let volumes = [BoardWorldVolume {
+            body: CollisionBody::Attached(0),
+            primitive: ContactPrimitive::Sphere(Sphere { center: Vector3::new(x + 0.6, 0.15, z + 0.4), radius: 0.25 }),
+            linear_velocity: Vector3::new(0., -1., 0.),
+            material: material(),
+        }];
+        let query = WorldContactSettings {
+            volume_padding: 0.02,
+            maximum_separating_distance: 0.5,
+            edge_cos_bend_normal_threshold: -1.,
+            convexity_epsilon: 0.,
+            is_object: false,
+        };
+        let retention = ContactRetentionSettings { capacity: 100, duplicate_distance_squared: 0.000001, deferred_reduction: false };
+        let snap = |hits: &[BoardCollision]| hits.iter().map(|h| retention_record(h.body_a, h.contact)).collect::<Vec<_>>();
+        let (s1, s8) = (snap(one.query_primitives(&volumes, query, retention)), snap(many.query_primitives(&volumes, query, retention)));
+        assert_eq!(s1, s8, "contacts {i}");
+        touched += !s1.is_empty() as usize;
+        assert_eq!(one.dynamic_hits(), many.dynamic_hits(), "hits {i}");
+    }
+    assert!(lines > 5 && touched > 5, "{lines} {touched}");
+}
+
+// SkateV 2026-12-13: the seam filters get the walkable candidates near each contact instead of every candidate of the
+// query's meshes. Every filter tests only walkable faces whose plan bounds hold a point within a wheelbase of the
+// contact, so the answers must not change.
+#[test]
+fn seam_prefilter_matches_the_full_candidate_scan() {
+    // a strip of floors, cracks, steps, sheets and risers along x, every 0.4 m
+    let mut w: Vec<WorldTriangle> = Vec::new();
+    for k in 0..30 {
+        let x = k as f32 * 0.4;
+        let y = match k % 5 { 0 => 0.0, 1 => -0.04, 2 => 0.015, 3 => 0.0, _ => 0.05 };
+        w.extend(floor(x, x + 0.38, y));
+        w.extend(riser_at(x + 0.38, y.min(0.0) - 0.05, y.max(0.0) + 0.02));
+        if k % 4 == 0 {
+            w.extend(floor(x + 0.1, x + 0.3, y + 0.012)); // a sheet on the floor
+        }
+    }
+    // a long riser across z (corners 6 m from the contacts) standing 3 cm proud of a floor at wheel-centre height
+    // (0.035), with walkable lips covering only its far corners: imported_internal_floor_edge's walkable_above probe
+    // at the corners must still see the lips (a filter keyed on the contact alone would not), so the contact is a seam
+    w.extend([
+        tri([[12.2, 0.015, -6.], [12.2, 0.065, 6.], [12.2, 0.015, 6.]]),
+        tri([[12.2, 0.015, -6.], [12.2, 0.065, -6.], [12.2, 0.065, 6.]]),
+    ]);
+    w.extend(floor(11.9, 12.5, 0.035)); // z -1..1
+    w.push(tri([[12.0, 0.07, 5.5], [12.0, 0.07, 6.5], [12.5, 0.07, 6.5]]));
+    w.push(tri([[12.0, 0.07, -6.5], [12.0, 0.07, -5.5], [12.5, 0.07, -6.5]]));
+    let make = |prefilter: bool, seams: bool| {
+        let mut b = BoardWorld::new(w.clone());
+        b.seam_prefilter = prefilter;
+        if seams {
+            b.enable_imported_floor_seams();
+        }
+        b
+    };
+    let (mut full, mut pre, mut bare) = (make(false, true), make(true, true), make(true, false));
+    let bodies = [
+        CollisionBody::Board(BodyId::RightFrontWheel),
+        CollisionBody::Board(BodyId::LeftBackWheel),
+        CollisionBody::Board(BodyId::Deck),
+    ];
+    let query = WorldContactSettings {
+        volume_padding: 0.02,
+        maximum_separating_distance: 0.1,
+        edge_cos_bend_normal_threshold: -1.,
+        convexity_epsilon: 0.,
+        is_object: false,
+    };
+    let retention = ContactRetentionSettings { capacity: 100, duplicate_distance_squared: 0.000001, deferred_reduction: false };
+    let snap = |hits: &[BoardCollision]| hits.iter().map(|h| retention_record(h.body_a, h.contact)).collect::<Vec<_>>();
+    let (mut contacts, mut filtered) = (0, 0);
+    for i in 0..130 {
+        let x = i as f32 * 0.1 - 0.4 * (i >= 120) as u8 as f32;
+        let y = if i >= 120 { 0.035 } else { 0.025 + 0.01 * (i % 4) as f32 };
+        let volumes: Vec<_> = bodies
+            .iter()
+            .enumerate()
+            .map(|(j, &body)| BoardWorldVolume {
+                body,
+                primitive: ContactPrimitive::Sphere(Sphere {
+                    center: Vector3::new(x + 0.02 * j as f32, y, -0.3 + 0.3 * j as f32),
+                    radius: RETAIL_WHEEL_RADIUS,
+                }),
+                linear_velocity: Vector3::new(4.0, -0.5 * (i % 3) as f32, 0.),
+                material: material(),
+            })
+            .collect();
+        let a = snap(full.query_primitives(&volumes, query, retention));
+        let b = snap(pre.query_primitives(&volumes, query, retention));
+        assert_eq!(a, b, "volume set {i}");
+        contacts += a.len();
+        filtered += (snap(bare.query_primitives(&volumes, query, retention)).len() != a.len()) as usize;
+    }
+    assert!(contacts > 50 && filtered > 5, "{contacts} contacts, {filtered} sets filtered");
+}
+
+// SkateV 2026-12-13: seam_candidates must keep faces over the source triangle's far corners (walkable_above probes
+// them), not only those near the contact.
+#[test]
+fn seam_candidates_cover_the_source_corners() {
+    let mut w: Vec<WorldTriangle> = vec![
+        tri([[12.2, 0.015, -6.], [12.2, 0.065, 6.], [12.2, 0.015, 6.]]),
+        tri([[12.2, 0.015, -6.], [12.2, 0.065, -6.], [12.2, 0.065, 6.]]),
+    ];
+    w.extend(floor(11.9, 12.5, 0.035));
+    w.push(tri([[12.0, 0.07, 5.5], [12.0, 0.07, 6.5], [12.5, 0.07, 6.5]]));
+    w.push(tri([[12.0, 0.07, -6.5], [12.0, 0.07, -5.5], [12.5, 0.07, -6.5]]));
+    let bounds: Vec<Bounds> = w.iter().map(|t| Bounds::from_points(t.triangle.vertices).unwrap()).collect();
+    let all: Vec<usize> = (0..w.len()).collect();
+    let walkable: Vec<usize> = all.iter().copied().filter(|&i| !(w[i].triangle.feature.normal.y < IMPORTED_SEAM_MIN_UP)).collect();
+    let (contact, normal) = (Vector3::new(12.2, 0.035, 0.), Vector3::new(-1., 0., 0.));
+    let mut near = Vec::new();
+    for source in [0usize, 1] {
+        seam_candidates(&walkable, contact, bounds[source], &bounds, &mut near);
+        let full = imported_internal_floor_edge(source, &w[source], contact, normal, &all, &w, &bounds);
+        let pre = imported_internal_floor_edge(source, &w[source], contact, normal, &near, &w, &bounds);
+        assert!(full, "source {source}: the riser buried under the lips is a seam");
+        assert_eq!(full, pre, "source {source}");
+    }
+}
+
+// SkateV 2026-12-13 (user: props react while clearly not touched): the query makes contacts ahead of a fast volume
+// (one frame of approach + padding) for the solver; only a touching contact counts as a dynamic hit.
+#[test]
+fn dynamic_hits_need_touching_contacts() {
+    let tri = WorldTriangle::from_vertices(
+        [Vector3::new(-1., 0., -1.), Vector3::new(-1., 0., 1.), Vector3::new(1., 0., -1.)],
+        material(),
+        0,
+        0xe0,
+        [1.; 3],
+        0.,
+    )
+    .unwrap();
+    let query = WorldContactSettings {
+        volume_padding: 0.05,
+        maximum_separating_distance: 0.5,
+        edge_cos_bend_normal_threshold: -1.,
+        convexity_epsilon: 0.,
+        is_object: false,
+    };
+    let retention = ContactRetentionSettings { capacity: 100, duplicate_distance_squared: 0.000001, deferred_reduction: false };
+    let at = |gap: f32, speed: f32| {
+        let mut w = annotated(vec![face(60., 1, -5.)]);
+        w.set_dynamic(vec![tri.clone()], vec![7]);
+        let volumes = [BoardWorldVolume {
+            body: CollisionBody::Attached(0),
+            primitive: ContactPrimitive::Sphere(Sphere { center: Vector3::new(-0.3, 0.25 + gap, -0.3), radius: 0.25 }),
+            linear_velocity: Vector3::new(0., -speed, 0.),
+            material: material(),
+        }];
+        let contacts = w.query_primitives(&volumes, query, retention).len();
+        (contacts, w.dynamic_hits().len())
+    };
+    let (c, h) = at(0.15, 12.0); // 15 cm away at 12 m/s: within the one-frame prediction (0.2 + 0.05 m)
+    assert!(c > 0, "the solver still gets the predicted contact");
+    assert_eq!(h, 0, "a predicted contact 15 cm away is not a hit");
+    let (_, h) = at(0.005, 1.0);
+    assert_eq!(h, 1, "a touching contact is a hit");
+    let (_, h) = at(-0.02, 0.0);
+    assert_eq!(h, 1, "an overlapping contact is a hit");
+}
+
+// SkateV 2026-12-13: a body part resting on a finely tessellated moving mesh (a prop) touched dozens of its
+// triangles, each with its own points, and the solver slowed 5-25x. One volume's points on one entity and facing are
+// cut to the retail 4-point manifold, near face contacts apart from the halo of edge points around; the deepest point
+// survives on either side of the two-sided host triangles, and a body lying flat keeps support at both ends.
+#[test]
+fn dynamic_contacts_reduce_and_keep_support() {
+    // a 2 x 2 m top of 20 x 20 quads (800 triangles, 10 cm), two-sided like the host's (0x1e1, -1 cosines), plus one
+    // side face below its edge at x = 1
+    let grid = |flip: bool| {
+        let tri = |a: [f32; 3], b: [f32; 3], c: [f32; 3]| {
+            let v = if flip { [a, c, b] } else { [a, b, c] };
+            WorldTriangle::from_vertices(v.map(|p| Vector3::new(p[0], p[1], p[2])), material(), 0, 0x1e1, [-1.; 3], 0.).unwrap()
+        };
+        let (n, d) = (20, 0.1f32);
+        let mut moving = Vec::new();
+        for i in 0..n {
+            for j in 0..n {
+                let (x0, z0, x1, z1) = (-1. + i as f32 * d, -1. + j as f32 * d, -1. + (i + 1) as f32 * d, -1. + (j + 1) as f32 * d);
+                moving.push(tri([x0, 0., z0], [x0, 0., z1], [x1, 0., z1]));
+                moving.push(tri([x0, 0., z0], [x1, 0., z1], [x1, 0., z0]));
+            }
+        }
+        moving.push(tri([1., 0., -1.], [1., -2., -1.], [1., -2., 1.]));
+        moving.push(tri([1., 0., -1.], [1., -2., 1.], [1., 0., 1.]));
+        let entities = vec![7; moving.len()];
+        let mut w = annotated(vec![face(60., 1, -5.)]);
+        w.set_dynamic(moving, entities);
+        w
+    };
+    let query = WorldContactSettings {
+        volume_padding: 0.05,
+        maximum_separating_distance: 0.5,
+        edge_cos_bend_normal_threshold: -1.,
+        convexity_epsilon: 0.,
+        is_object: false,
+    };
+    let retention = ContactRetentionSettings { capacity: u32::MAX, duplicate_distance_squared: -1.0, deferred_reduction: false };
+    let volume = |primitive| BoardWorldVolume {
+        body: CollisionBody::Attached(0),
+        primitive,
+        linear_velocity: Vector3::new(0., -1., 0.),
+        material: material(),
+    };
+    let sphere = |c: [f32; 3]| volume(ContactPrimitive::Sphere(Sphere { center: Vector3::new(c[0], c[1], c[2]), radius: 0.12 }));
+    // (gap along the normal, contact x) of each contact
+    let gaps = |w: &mut BoardWorld, v: &[BoardWorldVolume]| -> Vec<(f32, f32)> {
+        w.query_primitives(v, query, retention)
+            .iter()
+            .map(|c| {
+                let (a, b, n) = (c.contact.position_on_a, c.contact.position_on_b, c.contact.normal);
+                ((a.x - b.x) * n.x + (a.y - b.y) * n.y + (a.z - b.z) * n.z, b.x)
+            })
+            .collect()
+    };
+    for flip in [false, true] {
+        let mut w = grid(flip);
+        // a sphere 1 cm into the top (the volume behind the face when the winding is flipped)
+        let g = gaps(&mut w, &[sphere([0.03, 0.11, 0.03])]);
+        assert!(g.len() <= 8, "flip {flip}: {} contacts", g.len());
+        let deepest = g.iter().map(|p| p.0).fold(f32::MAX, f32::min);
+        assert!(deepest < -0.005, "flip {flip}: the penetrating contact survives, deepest {deepest}, {g:?}");
+        assert_eq!(w.dynamic_hits().len(), 1);
+        // a body part lying flat (a 0.8 m capsule, 1 cm in): both ends keep a penetrating support point
+        let lying = volume(ContactPrimitive::Capsule {
+            center: Vector3::new(0.03, 0.07, 0.03),
+            axis: Vector3::new(1., 0., 0.),
+            half_length: 0.4,
+            radius: 0.08,
+        });
+        let g = gaps(&mut w, &[lying]);
+        assert!(g.len() <= 8, "flip {flip}: {} contacts lying", g.len());
+        let support: Vec<f32> = g.iter().filter(|p| p.0 <= 0.0).map(|p| p.1).collect();
+        let (lo, hi) = support.iter().fold((f32::MAX, f32::MIN), |(l, h), &x| (l.min(x), h.max(x)));
+        assert!(support.len() >= 2 && hi - lo > 0.5, "flip {flip}: support at both ends, got x {support:?} of {g:?}");
+    }
+    let mut w = grid(false);
+    let edge = gaps(&mut w, &[sphere([1.05, -0.02, 0.0])]);
+    assert!((2..=16).contains(&edge.len()), "over the edge: a manifold per facing (top, side), got {}", edge.len());
+    let two = gaps(&mut w, &[sphere([-0.5, 0.11, 0.0]), sphere([0.5, 0.11, 0.0])]);
+    assert!((2..=16).contains(&two.len()), "two volumes, got {}", two.len());
+}
+
+// SkateV 2026-12-13: host triangles are two-sided; a fast volume closing on a face from behind (a mirrored prop, the
+// underside of a thin roof) must get the same one-frame predictive contacts as one closing from the front, or it
+// passes through in one step. One-sided static faces keep the retail behaviour.
+#[test]
+fn dynamic_back_faces_predict_like_front_faces() {
+    let query = WorldContactSettings {
+        volume_padding: 0.05,
+        maximum_separating_distance: 0.5,
+        edge_cos_bend_normal_threshold: -1.,
+        convexity_epsilon: 0.,
+        is_object: false,
+    };
+    let retention = ContactRetentionSettings { capacity: u32::MAX, duplicate_distance_squared: -1.0, deferred_reduction: false };
+    // a 2 x 2 m face at y = 0, normal +y (front) or -y (flipped winding), as one moving entity
+    let run = |flip: bool, from_above: bool, speed: f32| {
+        let q = |a: [f32; 3], b: [f32; 3], c: [f32; 3]| {
+            let v = if flip { [a, c, b] } else { [a, b, c] };
+            WorldTriangle::from_vertices(v.map(|p| Vector3::new(p[0], p[1], p[2])), material(), 0, 0x1e1, [-1.; 3], 0.).unwrap()
+        };
+        let mut w = annotated(vec![face(60., 1, -5.)]);
+        w.set_dynamic(
+            vec![q([-1., 0., -1.], [-1., 0., 1.], [1., 0., 1.]), q([-1., 0., -1.], [1., 0., 1.], [1., 0., -1.])],
+            vec![7, 7],
+        );
+        // a 0.1 m sphere 0.15 m from the face, closing at `speed` (12 m/s: 0.2 m in one 60 Hz frame)
+        let (y, vy) = if from_above { (0.25, -speed) } else { (-0.25, speed) };
+        let volumes = [BoardWorldVolume {
+            body: CollisionBody::Attached(0),
+            primitive: ContactPrimitive::Sphere(Sphere { center: Vector3::new(0.1, y, 0.1), radius: 0.1 }),
+            linear_velocity: Vector3::new(0., vy, 0.),
+            material: material(),
+        }];
+        w.query_primitives(&volumes, query, retention).len()
+    };
+    let front = run(false, true, 12.0);
+    assert!(front > 0, "closing on the front face fast: predicted contacts");
+    assert_eq!(run(true, true, 12.0), front, "the same face wound the other way (the volume behind it)");
+    assert_eq!(run(false, false, 12.0), front, "closing on the face from below");
+    // moving away from the face is no approach on either side
+    assert_eq!(run(false, true, -12.0), 0);
+    assert_eq!(run(true, true, -12.0), 0);
+}

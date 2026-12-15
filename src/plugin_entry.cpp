@@ -120,7 +120,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <iterator>
+#include <condition_variable>  // 2026-12-12 perf: push send thread
+#include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -345,9 +349,11 @@ Config load_config(const std::wstring& path, const std::wstring& bin, bool& foun
     c.presentation_flags = static_cast<uint32_t>(ini_num(path, "presentation_flags", 1));
     // 2026-12-11: the runtime's GTA VI StaticBounds reader (static_bounds.rs) reads its mode from the environment;
     // off (default) leaves the variable unset, as before
-    if (const std::string lsb = ini_str(path, "live_static_bounds", "off"); lsb == "shadow" || lsb == "on") {
-        SetEnvironmentVariableW(L"SKATEV_LIVE_STATIC_BOUNDS", lsb == "on" ? L"on" : L"shadow");
-        g_live_bounds_on = lsb == "on";
+    // 2026-12-13: tiles = areas from the host set only (world-cache tiles + rails / props), no live StaticBounds read,
+    // host pushes gated near the skater like on (static_bounds.rs run_tiles); tile triangles keep their flag bits
+    if (const std::string lsb = ini_str(path, "live_static_bounds", "off"); lsb == "shadow" || lsb == "on" || lsb == "tiles") {
+        SetEnvironmentVariableW(L"SKATEV_LIVE_STATIC_BOUNDS", lsb == "on" ? L"on" : lsb == "tiles" ? L"tiles" : L"shadow");
+        g_live_bounds_on = lsb == "on" || lsb == "tiles";
     }
     // 2026-12-11: least seconds between two asked live-bounds rebuilds (static_bounds.rs rebuild_gap; empty = its 5)
     if (const std::string gap = ini_str(path, "live_rebuild_gap_s", ""); !gap.empty())
@@ -514,6 +520,7 @@ struct Runtime {
     SvGetStatusTextFn status_text = nullptr;
     // optional
     SvSetHostWorldFn set_host_world = nullptr;
+    SvSetHostRailsFn set_host_rails = nullptr;  // 2026-12-13 rail layer
     SvLifecycleTrackFn track = nullptr;
     SvLifecycleEnterFn enter = nullptr;          // 2026-12-09 lifecycle: start off the board, board in hand
     SvLifecycleGetStateFn get_state = nullptr;   // 2026-12-09 lifecycle: phase / possession / Skate state
@@ -1002,6 +1009,7 @@ void load_runtime(Plugin& p) {
     sym(r.mod, r.output, "sv_get_output", &missing);
     sym(r.mod, r.status_text, "sv_get_status_text", &missing);
     sym(r.mod, r.set_host_world, "sv_set_host_world", nullptr);
+    sym(r.mod, r.set_host_rails, "sv_set_host_rails", nullptr);  // 2026-12-13 rail layer
     sym(r.mod, r.track, "sv_lifecycle_track", nullptr);
     sym(r.mod, r.enter, "sv_lifecycle_enter", nullptr);          // 2026-12-09 lifecycle (optional)
     sym(r.mod, r.get_state, "sv_lifecycle_get_state", nullptr);  // 2026-12-09 lifecycle (optional)
@@ -1033,6 +1041,12 @@ void load_runtime(Plugin& p) {
          !p.cfg.lifecycle ? "OFF (ini lifecycle=0: on the board at once, as before)"
          : r.enter        ? "ON (ini lifecycle=1)"
                           : "unavailable (no sv_lifecycle_enter: on the board at once, as before)");
+    // 2026-12-13 rail layer: the runtime cuts and adds the rails itself (sv_set_host_rails); an older runtime gets
+    // them in the host world as before
+    rails::set_layer(r.set_host_rails != nullptr);
+    LOGI("rails: %s", r.set_host_rails ? "sent as their own layer (sv_set_host_rails): rail changes never rebuild the "
+                                         "static set"
+                                       : "cut and appended in the host world (runtime has no sv_set_host_rails)");
     create_runtime(p);
 }
 
@@ -1195,12 +1209,20 @@ void life_tick() {
     SvLifecycleState st{};
     if (!life_read(st)) {
         p.life_have = false;
+        trick_hud::set_loading(false);
         return;
     }
     const SvLifecycleState old = p.life;
     const bool first = !p.life_have;
     p.life = st;
     p.life_have = true;
+    if (first || st.loading != old.loading) {  // 2026-12-13 loading hold (far marker return / teleport)
+        trick_hud::set_loading(st.loading != 0);
+        if (!first || st.loading)
+            LOGI("lifecycle: %s", st.loading ? "LOADING: the runtime holds the physics until the collision around the "
+                                               "skater is in (far teleport); the trick panel says so"
+                                             : "loading hold over: riding on");
+    }
     if (st.prepared && !p.life_prepared_logged) {
         p.life_prepared_logged = true;
         LOGI("lifecycle: Skate session prepared in the background (%.0f ms on the worker, %llu ms after the first "
@@ -1365,11 +1387,14 @@ struct PushStats {
     uint32_t last_tris = 0, last_baked = 0, last_bake_dropped = 0;
 } g_push;
 // 0.8.3: in-place compaction of triangles that are non-finite, have an edge under 1 mm or an area under 1 mm^2.
-uint32_t drop_degenerate(std::vector<SvHostTri>& all, std::vector<uint8_t>& kinds) {
-    size_t w = 0;
+// 2026-12-12 perf: from index `from` (the push job drops them before the rails are appended, the script thread on the
+// rail strips only); any thread.
+uint32_t drop_degenerate(std::vector<SvHostTri>& all, std::vector<uint8_t>& kinds, size_t from = 0) {
+    size_t w = std::min(from, all.size());
     uint32_t dropped = 0;
+    kinds.resize(all.size(), 0);
     auto fin = [](const SvVec3& v) { return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z); };
-    for (size_t i = 0; i < all.size(); ++i) {
+    for (size_t i = w; i < all.size(); ++i) {
         const SvHostTri& t = all[i];
         bool ok = fin(t.a) && fin(t.b) && fin(t.c);
         if (ok) {
@@ -1388,7 +1413,7 @@ uint32_t drop_degenerate(std::vector<SvHostTri>& all, std::vector<uint8_t>& kind
         }
         if (w != i) {
             all[w] = all[i];
-            if (i < kinds.size()) kinds[w] = kinds[i];
+            kinds[w] = kinds[i];
         }
         ++w;
     }
@@ -1448,11 +1473,108 @@ struct PushCtx {
     float qx = NAN, qy = NAN, under_z = NAN;
     const char* under = "";
     ULONGLONG now_ms = 0;
+    // 2026-12-12 perf: the push signature (hash of the composed changing part and its kinds, the tile position, each
+    // listed tile's hash, the rails' tail_sig): equal inputs make an equal set, so it stands for the set's hash
+    uint64_t sig = 0;
+    std::shared_ptr<std::atomic<uint32_t>> dropped;  // degenerate triangles the job's post step dropped
 } g_pctx;
 const char* g_push_after = nullptr;  // an urgent push asked for while the set was out: run once it is back
 uint64_t g_push_waited = 0, g_push_stale = 0;  // requests while out / results dropped (rails changed meanwhile)
+uint64_t g_push_early_same = 0;  // 2026-12-12 perf: skipped on the signature before anything heavy ran
 
 void push_finish(const PushCtx& c, uint32_t clear_hits);
+
+uint64_t mix64(uint64_t h, uint64_t v) { return (h ^ (v + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2))) * 1099511628211ull; }
+
+// 2026-12-12 perf: material bits of the push set from index `from` (any thread): bit 31 = a world-cache tile the
+// runtime's live StaticBounds may replace, bit 30 = a still mover's static copy (rebuilt at once).
+void push_material_bits(std::vector<SvHostTri>& all, const std::vector<uint8_t>& kinds, size_t from, bool live_bounds) {
+    if (kinds.size() != all.size()) return;
+    for (size_t i = from; i < all.size(); ++i)
+        if (kinds[i] == 21 && live_bounds) all[i].material |= 0x80000000u;  // 2026-12-11: tiles the runtime may replace
+        else if (kinds[i] == kStaticMoverKind) all[i].material |= 0x40000000u;  // 2026-12-11 bridge-static
+}
+
+// 2026-12-12 perf: a listed tile with a walkable triangle under (x, y) below max_z (the tile around the point first).
+// 2026-12-12 (run3: "EMPTY: 1.5 m patch added" at the top of a bowl wall, a flat shelf 0.75 m into the bowl): any
+// triangle whose box reaches the square x +- h, y +- h between zlo and zhi. Steep faces (walls, transitions) are
+// what tri_under skips; their presence means the spot is not empty and a flat patch would cut into them.
+bool any_near(const std::vector<SvHostTri>& tris, size_t from, size_t to, float x, float y, float h, float zlo, float zhi) {
+    for (size_t k = from; k < to; ++k) {
+        const SvHostTri& t = tris[k];
+        if (std::max({t.a.x, t.b.x, t.c.x}) < x - h || std::min({t.a.x, t.b.x, t.c.x}) > x + h) continue;
+        if (std::max({t.a.y, t.b.y, t.c.y}) < y - h || std::min({t.a.y, t.b.y, t.c.y}) > y + h) continue;
+        if (std::max({t.a.z, t.b.z, t.c.z}) < zlo || std::min({t.a.z, t.b.z, t.c.z}) > zhi) continue;
+        return true;
+    }
+    return false;
+}
+
+bool tiles_under(const wcache::Snap& snap, float x, float y, float* z, float max_z) {
+    const int cx = static_cast<int>(std::floor(x / wcache::kCellM)), cy = static_cast<int>(std::floor(y / wcache::kCellM));
+    for (const wcache::SnapTile& t : snap.tiles)
+        if (t.cx == cx && t.cy == cy && tri_under(*t.tris, 0, t.tris->size(), x, y, z, max_z)) return true;
+    for (const wcache::SnapTile& t : snap.tiles)  // a triangle reaching over the cell edge (rare)
+        if ((t.cx != cx || t.cy != cy) && tri_under(*t.tris, 0, t.tris->size(), x, y, z, max_z)) return true;
+    return false;
+}
+
+// 2026-12-12 perf: sv_set_host_world on its own thread. The runtime turns the ~300k triangles into its host world
+// (copies, finite checks) before it queues them: milliseconds on the script thread for every push. One send at a
+// time; while it runs the set is out (no compose), push_poll() takes it back and does the bookkeeping. The runtime's
+// exports take a shared handle and queue on a thread-safe channel; sv_destroy waits for the send (push_send_wait).
+struct PushSend {
+    std::mutex m;
+    std::condition_variable cv;
+    bool go = false;
+    std::atomic<bool> done{false};
+    bool busy = false;  // script thread: handed over, not taken back yet
+    std::vector<SvHostTri> tris;
+    SvSetHostWorldFn fn = nullptr;
+    void* rt = nullptr;
+    SvVec3 centre{};
+    uint32_t gen = 0, queued = 0;
+    bool faulted = false;
+    double us = 0;
+    // the script thread's bookkeeping once it is back
+    PushCtx c;
+    uint32_t clear_hits = 0, rail_tris = 0;
+    int64_t clear_delta = 0;
+    size_t n = 0;
+};
+PushSend* g_send = nullptr;  // never freed (its thread stays parked at exit)
+
+void push_send_main(PushSend* s) {
+    LARGE_INTEGER f;
+    QueryPerformanceFrequency(&f);
+    for (;;) {
+        {
+            std::unique_lock<std::mutex> lk(s->m);
+            s->cv.wait(lk, [&] { return s->go; });
+            s->go = false;
+        }
+        LARGE_INTEGER t0, t1;
+        QueryPerformanceCounter(&t0);
+        uint32_t q = 0;
+        auto call = [&] { q = s->fn(s->rt, s->tris.data(), static_cast<uint32_t>(s->tris.size()), s->centre, s->gen); };
+        s->faulted = !guarded(call);
+        s->queued = q;
+        QueryPerformanceCounter(&t1);
+        s->us = static_cast<double>(t1.QuadPart - t0.QuadPart) * 1e6 / static_cast<double>(f.QuadPart);
+        s->done.store(true, std::memory_order_release);
+    }
+}
+
+bool push_send_busy() { return g_send && g_send->busy; }
+
+// Before sv_destroy: the send in flight finishes (its bookkeeping is dropped with the runtime).
+void push_send_wait() {
+    if (!push_send_busy()) return;
+    while (!g_send->done.load(std::memory_order_acquire)) Sleep(1);
+    g_send->busy = false;
+    g_push_all.swap(g_send->tris);
+    g_push_all.clear();
+}
 
 void push_host_world(const char* why) {
     Sampler& s = g->smp;
@@ -1464,13 +1586,13 @@ void push_host_world(const char* why) {
     // only the noisy ones (rails, walls, edges, ramps, object collision, deferred) wait push_min_ms
     static constexpr const char* kFloor[] = {"safeguard respawn check", "sample", "world cache", "baked cells",
                                              "baked layer", "fine", "bail remount check",
-                                             "movers"};  // 2026-12-11 bridge-static: a moving leaf's static copy goes at once
+                                             "movers"};  // bridge-static: a moving leaf's static copy goes at once
     bool urgent = g->push_count == 0;
     for (const char* f : kFloor) urgent = urgent || std::strcmp(why, f) == 0;
     // 0.8.5 (PORT.md section 27): the collision view asks for one compose when it turns on (not throttled; the set is
     // only sent when it differs from the last push, as any push)
     const bool view_req = std::strcmp(why, "collision view") == 0;
-    if (rails::clear_busy()) {  // 2026-12-09 clearfast: a set is out for its clearance: compose again once it is back
+    if (rails::clear_busy() || push_send_busy()) {  // 2026-12-09 clearfast: a set is out for its clearance (2026-12-12: or its send): compose again once it is back
         if (!g_push_pending) ++g_push_waited;
         g_push_pending = true;
         if (urgent || view_req) g_push_after = why;
@@ -1504,8 +1626,11 @@ void push_host_world(const char* why) {
     // 2026-12-09 worldcache (PORT.md section 44): the exact map tiles (kind 21); user-bake triangles under their
     // coverage are dropped first (wcache_wins=1), tile triangles under a prebake layer are left out
     wcache::filter_baked(all, before_bake, kinds);
-    wcache::append(all, &kinds);
-    const uint32_t baked_tris = static_cast<uint32_t>(all.size() - before_bake);
+    // 2026-12-12 perf: whole tiles are only listed here; the push job inserts their triangles at tile_pos
+    wcache::Snap snap;
+    wcache::snapshot(all, &kinds, snap);
+    size_t tile_pos = all.size();
+    const uint32_t baked_tris = static_cast<uint32_t>(all.size() - before_bake + snap.tris);
     // The skater's point: the runtime's skater while skating, else the player's feet.
     float qx = NAN, qy = NAN, qz = NAN;
     if (g->skate == SkateState::active && std::isfinite(g->out.skater_position.x + g->out.skater_position.y)) {
@@ -1517,12 +1642,16 @@ void push_host_world(const char* why) {
     const char* under = "n/a (no position)";
     float under_z = NAN;
     uint32_t patch_tris = 0;
+    auto under_any = [&](float* z, float max_z) {  // 2026-12-12 perf: + the listed tiles
+        return tri_under(all, 0, all.size(), qx, qy, z, max_z) || tiles_under(snap, qx, qy, z, max_z);
+    };
     if (std::isfinite(qx + qy)) {
         under = "ok";
-        if (!tri_under(all, 0, all.size(), qx, qy, &under_z, std::isfinite(qz) ? qz + 1.5f : INFINITY)) {
+        if (!under_any(&under_z, std::isfinite(qz) ? qz + 1.5f : INFINITY)) {
             if (auto_coll && (coarse_dropped || bake_dropped)) {  // keep the whole coarse grid (and no baked filter)
                 all.clear();
                 kinds.clear();
+                snap.clear();  // (no tiles in this fallback, as before)
                 all.insert(all.end(), s.tris.begin(), s.tris.end());
                 coarse_kept = all.size();
                 coarse_dropped = 0;
@@ -1531,9 +1660,10 @@ void push_host_world(const char* why) {
                 fine::append(all);
                 kinds.resize(all.size(), 1);
                 fine_tris = static_cast<uint32_t>(all.size() - coarse_kept);
+                tile_pos = all.size();
                 under = "EMPTY with the fine / bake filter: full coarse grid kept";
             }
-            if (!tri_under(all, 0, all.size(), qx, qy, &under_z, std::isfinite(qz) ? qz + 1.5f : INFINITY)) {
+            if (!under_any(&under_z, std::isfinite(qz) ? qz + 1.5f : INFINITY)) {
                 // probe from above the best known ground (safe spot nearby, coarse, else the point itself)
                 float ref = NAN;
                 const Guard& gd = g->guard;
@@ -1542,7 +1672,24 @@ void push_host_world(const char* why) {
                 if (!std::isfinite(ref) && coarse_ground_at(qx, qy, cz)) ref = cz;
                 if (!std::isfinite(ref) && std::isfinite(qz)) ref = qz;
                 float gz = NAN;
-                if (std::isfinite(ref) && ground_probe(qx, qy, ref + g->cfg.follow_up, gz, nullptr) && std::isfinite(gz)) {
+                const bool probed = std::isfinite(ref) && ground_probe(qx, qy, ref + g->cfg.follow_up, gz, nullptr) &&
+                                    std::isfinite(gz);
+                // 2026-12-12: no patch where the set has geometry around the skater (steep faces only: a bowl wall,
+                // a transition) or where the skater is already under the probed ground (a patch above them holds
+                // nothing; the fall guard handles it): the push goes on without one
+                const float zc = std::isfinite(qz) ? qz : (probed ? gz : NAN);
+                bool geometry = false;
+                if (std::isfinite(zc)) {
+                    geometry = any_near(all, 0, all.size(), qx, qy, 0.75f, zc - 2.0f, zc + 2.0f);
+                    for (size_t ti = 0; !geometry && ti < snap.tiles.size(); ++ti)
+                        geometry = any_near(*snap.tiles[ti].tris, 0, snap.tiles[ti].tris->size(), qx, qy, 0.75f,
+                                            zc - 2.0f, zc + 2.0f);
+                }
+                const bool below = probed && std::isfinite(qz) && gz > qz + 0.5f;
+                if (geometry || below) {
+                    under = geometry ? "steep faces only under the skater (wall / transition): no patch"
+                                     : "skater below the probed ground: no patch (fall guard)";
+                } else if (probed) {
                     const float h = 0.75f;
                     const SvVec3 a{qx - h, qy - h, gz}, b{qx + h, qy - h, gz}, c{qx + h, qy + h, gz}, d{qx - h, qy + h, gz};
                     all.push_back({a, b, c, 0});  // CCW from above: up-facing
@@ -1577,25 +1724,62 @@ void push_host_world(const char* why) {
     ramps::append(all, kinds);
     dynamic::append_static(all, kinds, kStaticMoverKind);  // 2026-12-11 bridge-static: still movers (drawbridge leaves)
     orails::append_collision(all, &kinds);  // 2026-12-09 rail-editor: user collision prims (kind 9), cleared like the rest
+    // 2026-12-12 perf: the signature of this set's inputs. The tiles count by the hash their reader computed once, the
+    // rails by their tail_sig: only the small changing part is hashed here. Same as the last push sent (and not
+    // urgent, not a view request, the view not wanting a copy): nothing changed, stop before anything heavy.
+    size_t rails_n = 0;
+    uint64_t sig = hash_tris(all);
+    for (uint8_t k : kinds) sig = (sig ^ k) * 1099511628211ull;
+    sig = mix64(sig, tile_pos);
+    for (const wcache::SnapTile& t : snap.tiles) sig = mix64(sig, t.hash);
+    sig = mix64(sig, rails::tail_sig(&rails_n));
+    sig = mix64(sig, (g_live_bounds_on ? 1u : 0u) | (rails::clear_async() ? 2u : 0u) | (rails::clear_sync_wanted() ? 4u : 0u));
+    if (sig == g_push_hash) dynamic::static_sent(dynamic::static_sig(), g->push_count);  // the runtime already has this set
+    if (!urgent && !view_req && sig == g_push_hash && !(!g_aim_only && cview::want_tris(sig))) {
+        g_push_pending = false;
+        ++g_push.same;
+        ++g_push_early_same;
+        g_push_last_ms = now_ms;
+        g_push.compose_us += static_cast<double>(perf::now() - tc0) * 1e6 / static_cast<double>(g->qpc_freq.QuadPart);
+        return;
+    }
     // 0.8.2 (PORT.md section 24): every non-rail triangle is clipped out of the emitted rails' acceptance volumes
     PushCtx c;
     c.why = why, c.urgent = urgent, c.view_req = view_req;
-    c.coarse_kept = coarse_kept, c.before_clear = all.size();
+    c.coarse_kept = coarse_kept, c.before_clear = all.size() + snap.tris;
+    c.sig = sig;
+    c.dropped = std::make_shared<std::atomic<uint32_t>>(0);
     c.coarse_dropped = coarse_dropped, c.fine_tris = fine_tris, c.baked_tris = baked_tris, c.bake_dropped = bake_dropped;
     c.wall_tris = wall_tris, c.marker_tris = marker_tris, c.patch_tris = patch_tris, c.generation = s.generation;
     c.qx = qx, c.qy = qy, c.under_z = under_z, c.under = under, c.now_ms = now_ms;
     c.static_sig = dynamic::static_sig();
-    if (rails::clear_async()) {
-        // 2026-12-09 clearfast: the pass runs on the job thread; push_poll() finishes this push when the clipped set is
-        // back (the runtime only ever gets a whole set: nothing is sent until then)
-        g_pctx = c;
-        rails::clear_submit(all, kinds);
+    // 2026-12-12 perf: the job thread inserts the tiles (pre), runs the clearance (when there are rails), then drops
+    // degenerate triangles and sets the material bits (post); the script thread only appends the rail strips after
+    rails::ClearHook pre;
+    if (!snap.tiles.empty())
+        pre = [snap, tile_pos](std::vector<SvHostTri>& v, std::vector<uint8_t>& k) { wcache::insert(snap, v, k, tile_pos); };
+    const std::shared_ptr<std::atomic<uint32_t>> dropped = c.dropped;
+    const bool live_bounds = g_live_bounds_on;
+    const size_t room = rails_n + 64;
+    rails::ClearHook post = [dropped, live_bounds, room](std::vector<SvHostTri>& v, std::vector<uint8_t>& k) {
+        dropped->store(drop_degenerate(v, k, 0), std::memory_order_relaxed);
+        push_material_bits(v, k, 0, live_bounds);
+        v.reserve(v.size() + room);  // the rail strips go in on the script thread without a reallocation
+        k.reserve(k.size() + room);
+    };
+    if (rails::clear_sync_wanted()) {  // rails_clear_async=0: everything here, as before
+        if (pre) pre(all, kinds);
+        const uint32_t clear_hits = rails::clear_volumes(all, kinds);
+        post(all, kinds);
         g_push.compose_us += static_cast<double>(perf::now() - tc0) * 1e6 / static_cast<double>(g->qpc_freq.QuadPart);
+        push_finish(c, clear_hits);
         return;
     }
-    const uint32_t clear_hits = rails::clear_volumes(all, kinds);
+    // 2026-12-09 clearfast: the pass runs on the job thread; push_poll() finishes this push when the clipped set is
+    // back (the runtime only ever gets a whole set: nothing is sent until then)
+    g_pctx = c;
+    rails::clear_submit(all, kinds, std::move(pre), std::move(post));
     g_push.compose_us += static_cast<double>(perf::now() - tc0) * 1e6 / static_cast<double>(g->qpc_freq.QuadPart);
-    push_finish(c, clear_hits);
 }
 
 // 2026-12-09 clearfast: the push after the clearance (rails, degenerate drop, runtime check snapshot, hash, view, send).
@@ -1609,7 +1793,9 @@ void push_finish(const PushCtx& c, uint32_t clear_hits) {
     const char* why = c.why;
     const bool urgent = c.urgent, view_req = c.view_req;
     const ULONGLONG now_ms = c.now_ms;
-    const int64_t clear_delta = static_cast<int64_t>(all.size()) - static_cast<int64_t>(c.before_clear);
+    const uint32_t post_dropped = c.dropped ? c.dropped->load(std::memory_order_relaxed) : 0;
+    const int64_t clear_delta =
+        static_cast<int64_t>(all.size()) + post_dropped - static_cast<int64_t>(c.before_clear);
     const size_t before_rails = all.size();
     rails::append(all, &kinds);  // rail strips (world_rails.cpp): kinds 4 table / props, 11 custom
     const uint32_t rail_tris = static_cast<uint32_t>(all.size() - before_rails);
@@ -1617,7 +1803,7 @@ void push_finish(const PushCtx& c, uint32_t clear_hits) {
        // slivers; a zero-area triangle has no normal and is the suspect for the runtime's "Nonfinite grab query")
         static uint32_t last_dropped = ~0u;
         static ULONGLONG next_drop_log = 0;
-        const uint32_t dropped = drop_degenerate(all, kinds);
+        const uint32_t dropped = post_dropped + drop_degenerate(all, kinds, before_rails);  // 2026-12-12: the rest ran in the job
         const ULONGLONG tnow = GetTickCount64();  // 0.8.6: at most one line per 30 s (it varied 25-41 every push)
         if (dropped != last_dropped && (dropped || last_dropped != ~0u) && tnow >= next_drop_log) {
             next_drop_log = tnow + 30000;
@@ -1627,12 +1813,10 @@ void push_finish(const PushCtx& c, uint32_t clear_hits) {
         }
     }
     rails::audit_push(all, kinds);  // 0.8.1: emitted rails vs the runtime's lip / burial rules (+ dump on request)
-    if (kinds.size() == all.size())
-        for (size_t i = 0; i < all.size(); ++i)
-            if (kinds[i] == 21 && g_live_bounds_on) all[i].material |= 0x80000000u;  // 2026-12-11: tiles the runtime may replace (see above)
-            else if (kinds[i] == kStaticMoverKind) all[i].material |= 0x40000000u;  // 2026-12-11 bridge-static: rebuilt at once
-    // 0.8.0: same set as the last push -> nothing to send (urgent pushes always go: the fall guard counts them)
-    const uint64_t h = hash_tris(all);
+    push_material_bits(all, kinds, before_rails, g_live_bounds_on);  // (the rest got them in the job's post step)
+    // 0.8.0: same set as the last push -> nothing to send (urgent pushes always go: the fall guard counts them).
+    // 2026-12-12 perf: the compose's input signature stands for the set (no hash over ~300k triangles here)
+    const uint64_t h = c.sig;
     if (h == g_push_hash) dynamic::static_sent(c.static_sig, g->push_count);  // the runtime already has this set
     g_push.compose_us += static_cast<double>(perf::now() - tc0) * 1e6 / static_cast<double>(g->qpc_freq.QuadPart);
     // 0.8.5 (PORT.md section 27): the view gets every composed set that differs from its copy (also when the push
@@ -1646,50 +1830,110 @@ void push_finish(const PushCtx& c, uint32_t clear_hits) {
         g_push_last_ms = now_ms;
         return;
     }
-    uint32_t queued = 0;
     const SvVec3 centre{s.cx, s.cy, s.cz};
     const uint32_t gen = ++g->push_count;
-    const int64_t ts0 = perf::now();
-    auto f = [&] { queued = r.set_host_world(r.rt, all.data(), static_cast<uint32_t>(all.size()), centre, gen); };
-    if (!guarded(f)) return runtime_fault("sv_set_host_world");
-    g_push.send_us += static_cast<double>(perf::now() - ts0) * 1e6 / static_cast<double>(g->qpc_freq.QuadPart);
     ++g_push.sent;
     g_push.last_tris = static_cast<uint32_t>(all.size());
     g_push.last_baked = c.baked_tris;
     g_push.last_bake_dropped = c.bake_dropped;
     g_push_hash = h;
     g_push_last_ms = now_ms;
-    walls::note_push(static_cast<uint32_t>(all.size()), c.wall_tris, queued);
-    if (queued) dynamic::static_sent(c.static_sig, gen);  // 2026-12-11 bridge-static: the handover waits for this build
     {  // 2026-12-11 live stats: the last push of the second
         stats::Rec& sr = stats::cur();
         sr.push_gen = gen, sr.push_why = why, sr.push_tris = static_cast<uint32_t>(all.size());
         sr.push_hf = static_cast<uint32_t>(c.coarse_kept), sr.push_fine = c.fine_tris, sr.push_baked = c.baked_tris;
         sr.push_walls = c.wall_tris, sr.push_rails = rail_tris;
     }
+    // 2026-12-12 perf: the send runs on its own thread; push_poll() logs it and does the rest once it is back
+    if (!g_send) {
+        g_send = new PushSend();
+        std::thread(push_send_main, g_send).detach();
+    }
+    PushSend& ps = *g_send;
+    ps.n = all.size();
+    ps.tris.swap(all);
+    all.clear();
+    ps.fn = r.set_host_world, ps.rt = r.rt, ps.centre = centre, ps.gen = gen, ps.queued = 0, ps.faulted = false;
+    ps.c = c, ps.clear_hits = clear_hits, ps.rail_tris = rail_tris, ps.clear_delta = clear_delta;
+    ps.done.store(false, std::memory_order_relaxed);
+    ps.busy = true;
+    {
+        std::lock_guard<std::mutex> lk(ps.m);
+        ps.go = true;
+    }
+    ps.cv.notify_one();
+}
+
+// 2026-12-12 perf: a send that came back: the set's buffer returns, then what the send's result decides (a fault
+// switches the runtime off; bridge-static's handover waits for a queued build) and the push's log line.
+void push_send_poll() {
+    if (!push_send_busy() || !g_send->done.load(std::memory_order_acquire)) return;
+    PushSend& ps = *g_send;
+    ps.busy = false;
+    g_push_all.swap(ps.tris);
+    g_push_all.clear();
+    if (ps.faulted) return runtime_fault("sv_set_host_world");
+    g_push.send_us += ps.us;
+    const PushCtx& c = ps.c;
+    walls::note_push(static_cast<uint32_t>(ps.n), c.wall_tris, ps.queued);
+    if (ps.queued) dynamic::static_sent(c.static_sig, ps.gen);  // 2026-12-11 bridge-static: the handover waits for this build
     LOGI("host world push %u (%s)%s: sv_set_host_world(%zu triangles = %zu heightfield g%u (%u covered by fine cells left "
          "out) + %u fine + %u baked (%u live triangles under baked cells left out) + %u walls + %u rails + %u marker "
-         "tile + %u patch) -> %u | rail clearance: %u triangles clipped (%+lld net) | under the skater (%.1f, %.1f): %s "
-         "(z %.2f)",
-         gen, why, autocoll::on() ? "" : " [AUTO COLLISION OFF]", all.size(), c.coarse_kept, c.generation, c.coarse_dropped, c.fine_tris, c.baked_tris, c.bake_dropped,
-         c.wall_tris, rail_tris, c.marker_tris, c.patch_tris, queued, clear_hits, static_cast<long long>(clear_delta), c.qx,
-         c.qy, c.under, c.under_z);
+         "tile + %u patch) -> %u in %.1f ms (send thread) | rail clearance: %u triangles clipped (%+lld net) | under the "
+         "skater (%.1f, %.1f): %s (z %.2f)",
+         ps.gen, c.why, autocoll::on() ? "" : " [AUTO COLLISION OFF]", ps.n, c.coarse_kept, c.generation, c.coarse_dropped,
+         c.fine_tris, c.baked_tris, c.bake_dropped, c.wall_tris, ps.rail_tris, c.marker_tris, c.patch_tris, ps.queued,
+         ps.us / 1000.0, ps.clear_hits, static_cast<long long>(ps.clear_delta), c.qx, c.qy, c.under, c.under_z);
+}
+
+// 2026-12-13 rail layer: the emitted rails to the runtime as their own set when they changed (content hash). The
+// runtime keeps them apart from the static set, so this never rebuilds it (a cheap compose near the change instead).
+uint64_t g_rails_sent = 0;
+void rails_layer_tick() {
+    Runtime& r = g->run;
+    if (!r.live() || !r.set_host_rails || !rails::layer_on()) return;
+    static std::vector<SvHostTri> strips;
+    static std::vector<SvRailVol> vols;
+    static uint32_t gen = 0;
+    static ULONGLONG next_log = 0;
+    static uint32_t seen = 0xFFFFFFFFu;  // 2026-12-13: copy + hash the layer only after the rails were rebuilt
+    const uint32_t v = rails::version();
+    if (v == seen && g_rails_sent) return;
+    const uint64_t h = rails::layer(strips, vols);
+    if (h == g_rails_sent) {
+        seen = v;
+        return;
+    }
+    const SvRailSet set{sizeof(SvRailSet), ++gen, strips.data(), static_cast<uint32_t>(strips.size()), vols.data(),
+                        static_cast<uint32_t>(vols.size())};
+    uint32_t ok = 0;
+    auto call = [&] { ok = r.set_host_rails(r.rt, &set); };
+    if (!guarded(call)) return runtime_fault("sv_set_host_rails");
+    if (!ok) return;
+    g_rails_sent = h;
+    seen = v;
+    const ULONGLONG now = GetTickCount64();
+    if (now >= next_log) {  // at most one line per 10 s
+        next_log = now + 10000;
+        LOGI("rail layer %u: %zu strip triangles, %zu clearance volumes sent", gen, strips.size(), vols.size());
+    }
 }
 
 // 2026-12-09 clearfast: each tick, before any push request: finishes the push whose clearance ran on the job thread.
+// 2026-12-12 perf: first takes back a finished send; a push asked for while either was out runs once both are back.
 void push_poll() {
+    push_send_poll();
     uint32_t hits = 0;
     const int st = rails::clear_poll(g_push_all, g_push_kinds, hits);
-    if (st == 0) return;
-    const PushCtx c = g_pctx;
     if (st > 0) {
+        const PushCtx c = g_pctx;
         perf::Scope ps(perf::kPush);
         push_finish(c, hits);
-    } else {  // the rails changed while it ran: compose again with the new set (same reason, same urgency)
+    } else if (st < 0) {  // the rails changed while it ran: compose again with the new set (same reason, same urgency)
         ++g_push_stale;
-        g_push_after = c.why;
+        g_push_after = g_pctx.why;
     }
-    if (g_push_after) {
+    if (g_push_after && !rails::clear_busy() && !push_send_busy()) {
         const char* w = g_push_after;
         g_push_after = nullptr;
         push_host_world(w);
@@ -1778,7 +2022,9 @@ void sample_finish() {
         LOGW("sample g%u: runtime has no sv_set_host_world (build the gta6-port runtime)", s.generation);
         return;
     }
-    push_host_world("sample");
+    // 2026-12-12 (user: performance): with auto collision off the coarse grid is not in the host set (only the
+    // fallbacks read it), so a new sample changes nothing there: no urgent push (run2: 41 "sample" pushes)
+    if (autocoll::on() || g->push_count == 0) push_host_world("sample");
     s.readback_at = GetTickCount64() + 4000;
 }
 
@@ -2061,6 +2307,7 @@ void recover_runtime(const char* why) {
     audio_out::shutdown();
     void* old = r.rt;
     r.rt = nullptr;
+    push_send_wait();  // 2026-12-12 perf: no sv_set_host_world in flight on the send thread
     auto f = [&] { r.destroy(old); };
     if (!guarded(f)) {
         r.faulted = true;
@@ -2072,6 +2319,7 @@ void recover_runtime(const char* why) {
     audio_out::start(p.host, p.ini_path, p.bin_dir, r.mod, r.live() ? r.rt : nullptr);
     pose::runtime_recreated();
     g_push_hash = 0;  // the new runtime has no host world: send the next one even if unchanged
+    g_rails_sent = 0;  // nor a rail layer
     g_push_pending = true;
     LOGI("runtime recovery %u: new handle %p (loading; a start runs once it is READY)", r.recoveries, r.rt);
 }
@@ -2422,6 +2670,16 @@ void fall_guard_restart_tick() {
     }
     if (now - gd.wait_t0 > static_cast<ULONGLONG>(g->cfg.restart_wait_s * 1000.0f)) {
         gd.wait = false;
+        // 2026-12-13 (in-game test at the skate park: its area builds in ~14 s, the teleport gave up at 10 s and left
+        // the player on foot): when only the runtime's collision is missing, start anyway; the runtime's LOADING hold
+        // keeps the skater still until collision exists under them (skatev-runtime worker.rs, 20 s cap).
+        if (std::strcmp(gd.who, "teleport") == 0 && miss.rfind("runtime", 0) == 0 && g->run.live()) {
+            LOGI("teleport: the runtime's collision is not built after %.0f s (%s): starting on the board; the runtime's "
+                 "LOADING hold waits for it", g->cfg.restart_wait_s, miss.c_str());
+            start_skating("teleport", true);
+            g_active_note = g->skate != SkateState::off ? "teleport" : nullptr;
+            return;
+        }
         LOGW("%s: NOT restarting: the world under the spot (%.2f, %.2f, %.2f) is still not valid after %.0f s (%s). "
              "You are on foot; start again from the menu / LB + d-pad right.",
              gd.who, gd.spot.x, gd.spot.y, gd.spot.z, g->cfg.restart_wait_s, miss.c_str());
@@ -3144,7 +3402,7 @@ void skate_tick(const SvPad& pad, float dt) {
             sample_begin("teleport (marker return?)", &c, ms.probe_z);
         }
     }
-    if (bail::check(o, ped, now)) return;  // 2026-12-09 bail handoff: Wipeout -> GTA ragdoll (skating stopped)
+    if (bail::check(o, ped, now)) return;  // bail handoff: Wipeout -> GTA ragdoll (skating stopped)
     if (std::isfinite(p.x + p.y + p.z)) {
         // SK8V (no pose hook): GTA ped forward is opposite Skate's skater heading; degrees -> radians.
         // 2026-12-10 gun aim: the ped root turns toward the aim (pose bones stay world-true: they are built against
@@ -3768,9 +4026,11 @@ void rt_verbose_tick() {
 // 2026-12-10 (user): the skating or walking value per diagcoll::riding_state; sent only when the mask changes
 void world_coll_tick() {
     static uint32_t sent = 3;  // the runtime's default (retail): nothing to send until the mask changes
+    static int mode = diagcoll::kWalk;  // 2026-12-12: the last mode (Nonspecific after a grind stays riding)
     Runtime& r = g->run;
     const uint32_t state = g->life_have ? g->life.skate_state : 0;
-    const uint32_t want = diagcoll::world_mask(diagcoll::mode_of(state));
+    mode = diagcoll::mode_after(state, mode);
+    const uint32_t want = diagcoll::world_mask(mode);
     if (!r.live() || want == sent) return;
     sent = want;
     auto fn = reinterpret_cast<SvSetWorldCollisionFn>(GetProcAddress(r.mod, "sv_set_world_collision"));
@@ -3780,7 +4040,7 @@ void world_coll_tick() {
     if (!guarded(f)) return runtime_fault("sv_set_world_collision");
     LOGI("Skate world collision: skater body %s (%s, Skate state %s %u), board deck/trucks %s "
          "(sv_set_world_collision(%u) readback %u%s)",
-         want & 1 ? "on" : want & 4 ? "cars only" : "off", diagcoll::mode_name(diagcoll::mode_of(state)),
+         want & 1 ? "on" : want & 4 ? "cars only" : "off", diagcoll::mode_name(mode),
          skate_state_name(state), state, want & 2 ? "on" : "off", want, ret,
          ret != want ? ", MISMATCH: older runtime drops bit 2 (body off the world, cars too)" : "");
 }
@@ -4612,11 +4872,13 @@ void perf_log_second(bool riding) {
                   ws.view_exists ? "EXISTS" : "none", ws.thread_us, static_cast<unsigned long long>(ws.loops));
     extra[2] = b;
     std::snprintf(b, sizeof(b),
-                  "host world: %llu pushes sent, %llu skipped (same set), %llu deferred (push_min_ms %d); compose %.0f "
-                  "us, sv_set_host_world %.0f us; last %u triangles (%u baked) | rail clearance on the job thread: "
-                  "%llu requests while a set was out, %llu results dropped (rails changed meanwhile), since start",
+                  "host world: %llu pushes sent, %llu skipped (same set; %llu on the signature since start), %llu "
+                  "deferred (push_min_ms %d); compose %.0f us (script thread), sv_set_host_world %.0f us (send thread); "
+                  "last %u triangles (%u baked) | push job: %llu requests while a set was out, %llu results dropped "
+                  "(rails changed meanwhile), since start",
                   static_cast<unsigned long long>(g_push.sent - prev_push.sent),
                   static_cast<unsigned long long>(g_push.same - prev_push.same),
+                  static_cast<unsigned long long>(g_push_early_same),
                   static_cast<unsigned long long>(g_push.deferred - prev_push.deferred), g_push_min_ms,
                   g_push.compose_us - prev_push.compose_us, g_push.send_us - prev_push.send_us, g_push.last_tris,
                   g_push.last_baked, static_cast<unsigned long long>(g_push_waited),
@@ -4974,6 +5236,50 @@ void tick_body() {
             else skate_ui::menu_request_toggle(), lb_left_edge = true;
         }
     }
+    {  // 2026-12-13 (user: stuck on GTA's phone after stopping, drawn wrong; button presses while skating made phone
+       // sounds). GTA opened its phone 0.5-0.9 s after each stop with no button held, past every phone action we block
+       // (INPUT_PHONE and its neighbours on groups 0 and 2; runs 12-14). So close it instead: while skating, and when it
+       // opens within 3 s of a stop without a d-pad up press of the user's own, the mod presses GTA's phone back
+       // (INPUT_GAME_MENU_CANCEL through SET_CONTROL_VALUE_NEXT_FRAME; tested in game 2026-12-13: one press closes it;
+       // INPUT_CELLPHONE_CANCEL and INPUT_FRONTEND_CANCEL do not).
+        static int prev_phone = -2;
+        static ULONGLONG last_stop_ms = 0, last_up_ms = 0, closing_since = 0;
+        static int presses = 0;
+        if (g_phone_grace_until && !last_stop_ms) last_stop_ms = now;
+        if (!g_phone_grace_until && p.skate != SkateState::off) last_stop_ms = 0;
+        if (pad.buttons & kXDpadUp) last_up_ms = now;
+        const int ph = camera::phone_up();
+        if (ph != prev_phone && ph >= 0 && prev_phone != -2) {
+            const bool user_up = last_up_ms && now - last_up_ms < 400;
+            const bool after_stop = last_stop_ms && now - last_stop_ms < 3000;
+            LOGI("phone: GTA's phone %s | skating %s | %s | d-pad up %s",
+                 ph ? "OPENED" : "closed",
+                 p.skate == SkateState::off ? "off" : p.skate == SkateState::active ? "ACTIVE" : "activating",
+                 last_stop_ms ? ("since the stop: " + std::to_string(now - last_stop_ms) + " ms").c_str() : "no recent stop",
+                 user_up ? "pressed by the user" : "not pressed");
+            if (ph == 1 && (p.skate != SkateState::off || (after_stop && !user_up))) closing_since = now, presses = 0;
+            if (ph == 0 && closing_since) {
+                LOGI("phone: closed by the mod after %d back press(es), %llu ms", presses, now - closing_since);
+                closing_since = 0;
+            }
+        }
+        if (ph == 1 && p.skate != SkateState::off && !closing_since) closing_since = now, presses = 0;  // open at the start
+        static bool tap = false;  // press on every other tick: separate presses (a held value is one press)
+        tap = !tap;
+        if (closing_since && ph == 1 && now - closing_since < 4000 && tap) {  // presses land once it finished opening (~1 s)
+            vise::NativeCall c;
+            c.push_i32(0);
+            c.push_u32(0x308588E6u);  // INPUT_GAME_MENU_CANCEL
+            c.push_f32(1.0f);
+            nat(0x045C4FA1175DA798ull, c, "SET_CONTROL_VALUE_NEXT_FRAME");  // PAD::, i32 group, u32 action, f32
+            ++presses;
+        }
+        if (closing_since && now - closing_since >= 4000) {
+            if (ph == 1) LOGW("phone: still open after %d back presses in 4 s; left to the user", presses);
+            closing_since = 0;
+        }
+        prev_phone = ph;
+    }
     {  // 2026-12-09: after a stop, keep the phone shut for 2 s and while d-pad up is still held (max 10 s): the
        // go-to-marker hold (LB + up) otherwise reaches the phone / scan app the moment suppression ends
         static ULONGLONG hard_end = 0;
@@ -5275,11 +5581,20 @@ void tick_body() {
             // 2026-12-09 rail-editor: review marks, object_rails.json hot reload, object rails / collision
             if (orails::tick(wp, world_on) && world_on) push_host_world("object collision");
             aimmark::tick(wp, pad_menu::review_open());  // 2026-12-09 dynobj: Review page cursor, mark as solid
-            if (rails::tick(wp, world_on, p.run.mod, live ? p.run.rt : nullptr)) push_host_world("rails");
+            if (rails::tick(wp, world_on, p.run.mod, live ? p.run.rt : nullptr) && !rails::layer_on()) push_host_world("rails");
+            rails_layer_tick();  // 2026-12-13 rail layer
         }
+        // 2026-12-12 perf (skate-stats.jsonl of a 20 min ride): with auto collision off (the shipped default) the push
+        // leaves the live walls and fine cells out, so their changes have nothing to send. They pushed anyway: "fine"
+        // counts as a floor source (urgent: no push_min_ms throttle, sent even when the set equals the last one), so a
+        // full ~300k-triangle compose + hash + send ran on this thread about every 2 s while riding (seconds with a push:
+        // tick max p50 17.8 ms vs 4.8 ms without one). Now neither asks for a push then, and live wall rays (24 shape tests
+        // a tick) only run while something uses them: auto collision or the edges pass (bakes sweep on their own).
+        const bool live_parts = autocoll::on();
         {
             perf::Scope sc(perf::kWalls);
-            if (walls::tick(wp, world_on) && !baking) push_host_world("walls");
+            if (walls::tick(wp, world_on && (live_parts || edges::enabled())) && !baking && live_parts)
+                push_host_world("walls");
         }
         // 0.6.0: fine local heightfield; frozen while the fall guard sees a fall. 0.7.1: also while the park teleport
         // still waits for collision (the 0.7.0 pass started then failed 2252 of 2304 cells). 0.8.0: paused by the A/B
@@ -5288,11 +5603,15 @@ void tick_body() {
             perf::Scope sc(perf::kFine);
             float fx0 = 0, fy0 = 0, fx1 = 0, fy1 = 0;
             const bool covered = !baking && fine::square(fx0, fy0, fx1, fy1) && bake::covers_square(fx0, fy0, fx1, fy1);
-            if ((g_fine_probes.load() && !covered) || baking) {
+            // 2026-12-12 (user: performance): the grid follows the skater only for a user of it (auto collision, the
+            // edges pass); otherwise it runs for a pass someone asked for (fine::busy: the fall guard's / remount's
+            // force_pass) and for bakes. run2: ~0.3 ms a tick avg with auto collision off, never pushed.
+            const bool fine_users = live_parts || edges::enabled() || fine::busy();
+            if ((g_fine_probes.load() && !covered && fine_users) || baking) {
                 if (fine::tick(wp, world_on || baking,
                                !baking && ((p.guard.falling && p.skate != SkateState::off) || skate_ui::park_busy() ||
                                            bail::ragdolling())) &&  // 2026-12-09 bail handoff: no recentre on a flying ped
-                    !baking)
+                    !baking && live_parts)  // 2026-12-12 perf: still probed (fall guard, bakes, edges), pushed only when used
                     push_host_world("fine");
             }
         }
@@ -5329,7 +5648,7 @@ void tick_body() {
             stop_skating("dynamic bodies call faulted");
         }
         if (dynamic::static_push_due(GetTickCount64())) push_host_world("movers");  // 2026-12-11 bridge-static (urgent: kFloor)
-        react::tick(GetTickCount64());  // 2026-12-09 reactions: ragdoll waits, car flushes, readbacks
+        react::tick(GetTickCount64());  // reactions: ragdoll waits, car flushes, readbacks
     }
     {
         perf::Scope sc(perf::kBoard);
@@ -5589,6 +5908,7 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host) {
         audio_out::shutdown();  // join the feeder (it pulls from the runtime handle) before sv_destroy
         Runtime& r = p->run;
         if (r.rt && !r.faulted && r.destroy) {
+            push_send_wait();  // 2026-12-12 perf: no sv_set_host_world in flight on the send thread
             auto f = [&] { r.destroy(r.rt); };
             if (!guarded(f)) LOGW("sv_destroy faulted");
             r.rt = nullptr;

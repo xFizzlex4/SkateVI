@@ -800,6 +800,9 @@ void bind(HMODULE mod, void* rt) {
 
 bool enabled() { return g_on.load(); }
 
+bool g_loading = false;  // loading hold (script thread only)
+void set_loading(bool on) { g_loading = on; }
+
 void tick(bool riding, bool paused) {
     drain_log();
     if (!g_on.load()) return;
@@ -826,6 +829,16 @@ void tick(bool riding, bool paused) {
     }
     apt_probe(true);
     if (g_t.faulted) return;
+    if (g_loading) {
+        Panel p;
+        p.visible = !paused;
+        p.kind = Kind::Live;
+        p.chain = "LOADING";
+        p.line = "Building the skate world here";
+        publish(p);
+        g_t.was_visible = p.visible;
+        return;
+    }
     SvScoreState st{};
     st.size = sizeof(st);
     uint32_t ok = 0;

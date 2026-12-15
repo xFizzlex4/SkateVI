@@ -872,6 +872,13 @@ void init(const vise_host_api_v1* host, const std::wstring& ini) {
 
 static void sync_gameplay(const Pose& p, const char* why);  // 2026-12-09 gameplay-cam sync (defined before off)
 
+int phone_up() {
+    VEngine& v = VE();
+    uint32_t flags = 0;
+    if (!v.ok || !rd(v.base + kRvaExpFlags, flags)) return -1;
+    return static_cast<int>((flags >> 3) & 1u);
+}
+
 void update(const SvOutput& o) {
     State& s = S();
     if (!s.host || !s.cfg.enabled) return;

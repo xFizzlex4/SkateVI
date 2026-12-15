@@ -216,7 +216,14 @@ struct Inst {
     k: u16,
     pose: u64,
     key: u32,
+    /// when its shape was last decoded (a pose-only change re-reads at most every POSE_REREAD)
+    read_at: std::time::Instant,
 }
+
+/// 2026-12-13: an object whose children keep moving (wind-swayed: an 84-child object near the skater re-read every
+/// 0.5 s scan, 1.5k triangles decoded on the game thread and Skate's moving geometry replaced each time) is re-read
+/// for its pose at most this often; a broken-off child or a changed bound is still read at once.
+const POSE_REREAD: std::time::Duration = std::time::Duration::from_secs(2);
 
 #[derive(Default)]
 struct Glue {
@@ -306,10 +313,10 @@ pub fn instance(model: u32, entity: u64, pos: [f32; 3]) -> (u32, u32) {
         return (0, 0);
     }
     let Some(img) = image() else { return (0, 0) };
-    instance_in(&mut glue().lock().unwrap(), &crate::static_bounds::Live, img, model, entity, pos)
+    instance_in(&mut glue().lock().unwrap(), &crate::static_bounds::Live, img, model, entity, pos, std::time::Instant::now())
 }
 
-fn instance_in(g: &mut Glue, m: &impl Mem, img: u64, model: u32, entity: u64, pos: [f32; 3]) -> (u32, u32) {
+fn instance_in(g: &mut Glue, m: &impl Mem, img: u64, model: u32, entity: u64, pos: [f32; 3], now: std::time::Instant) -> (u32, u32) {
     let Some(base) = g.models.get(&model).and_then(|n| n.shape.clone()) else { return (0, 0) };
     if base.kids.1 < 2 || entity == 0 {
         return (0, 0); // not a multi-part composite: nothing can break off
@@ -321,7 +328,9 @@ fn instance_in(g: &mut Glue, m: &impl Mem, img: u64, model: u32, entity: u64, po
         g.insts.remove(&(entity, model));
         return (0, parts);
     }
-    if let Some(i) = g.insts.get(&(entity, model)).filter(|i| i.bound == bound && i.k == k && i.pose == pose) {
+    if let Some(i) = g.insts.get(&(entity, model)).filter(|i| {
+        i.bound == bound && i.k == k && (i.pose == pose || (i.key != 0 && now.saturating_duration_since(i.read_at) < POSE_REREAD))
+    }) {
         return (i.key, parts);
     }
     // one key per object: a re-read (arm moved, piece broke) replaces its triangles in place (dynamic install)
@@ -334,7 +343,7 @@ fn instance_in(g: &mut Glue, m: &impl Mem, img: u64, model: u32, entity: u64, po
         }
         Err(_) => 0, // model shape stays until this object's bound, child count or pose changes
     };
-    g.insts.insert((entity, model), Inst { bound, k, pose, key });
+    g.insts.insert((entity, model), Inst { bound, k, pose, key, read_at: now });
     (key, parts)
 }
 
@@ -440,18 +449,18 @@ mod tests {
         let s = entity_shape(&intact, img, BASE, [10.0, 20.0, 3.0]).unwrap();
         assert_eq!(s.kids, (2, 2));
         g.models.insert(7, Noted { tries: 0, shape: Some(Arc::new(s)), verdict: 0 });
-        assert_eq!(instance_in(&mut g, &intact, img, 7, BASE, [10.0, 20.0, 3.0]), (0, 2 << 16));
+        assert_eq!(instance_in(&mut g, &intact, img, 7, BASE, [10.0, 20.0, 3.0], t0()), (0, 2 << 16));
         let mut b = world();
         put(&mut b, 0x608, &0u64.to_le_bytes()); // the type 13 child broke off
         let broken = FileMem { base: BASE, bytes: b };
-        let (key, parts) = instance_in(&mut g, &broken, img, 7, BASE, [10.0, 20.0, 3.0]);
+        let (key, parts) = instance_in(&mut g, &broken, img, 7, BASE, [10.0, 20.0, 3.0], t0());
         assert!(key > 2 && key != 7);
         assert_eq!(parts, 1 | 2 << 16);
         let (k2, m2, sh) = g.fresh_inst.pop().unwrap();
         assert_eq!((k2, m2, sh.tris.len(), sh.hi[0]), (key, 7, 12, 1.0)); // only the box child's 12 triangles
-        assert_eq!(instance_in(&mut g, &broken, img, 7, BASE, [10.0, 20.0, 3.0]).0, key); // cached, not re-read
+        assert_eq!(instance_in(&mut g, &broken, img, 7, BASE, [10.0, 20.0, 3.0], t0()).0, key); // cached, not re-read
         assert!(g.fresh_inst.is_empty());
-        assert_eq!(instance_in(&mut g, &intact, img, 7, BASE, [10.0, 20.0, 3.0]).0, 0);
+        assert_eq!(instance_in(&mut g, &intact, img, 7, BASE, [10.0, 20.0, 3.0], t0()).0, 0);
     }
 
     /// world() with an identity current-matrix table (+0x78) at +0x700; child 1 lifted by `dz`.
@@ -467,6 +476,10 @@ mod tests {
         b
     }
 
+    fn t0() -> std::time::Instant {
+        std::time::Instant::now()
+    }
+
     #[test]
     fn a_moved_arm_is_re_read_with_its_pose_and_a_broken_child_dropped() {
         let p = [10.0, 20.0, 3.0];
@@ -475,25 +488,30 @@ mod tests {
         let s = entity_shape(&rest, IMG, BASE, p).unwrap();
         assert_eq!(s.hi[2], 2.0);
         g.models.insert(7, Noted { tries: 0, shape: Some(Arc::new(s)), verdict: 0 });
-        assert_eq!(instance_in(&mut g, &rest, IMG, 7, BASE, p).0, 0); // same pose as the model: model shape
-        assert_eq!(instance_in(&mut g, &FileMem { base: BASE, bytes: posed(0.001) }, IMG, 7, BASE, p).0, 0); // noise
+        let t = t0();
+        let later = |s: u64| t + std::time::Duration::from_secs(s);
+        assert_eq!(instance_in(&mut g, &rest, IMG, 7, BASE, p, t).0, 0); // same pose as the model: model shape
+        assert_eq!(instance_in(&mut g, &FileMem { base: BASE, bytes: posed(0.001) }, IMG, 7, BASE, p, t).0, 0); // noise
         let up = FileMem { base: BASE, bytes: posed(10.0) };
-        let (key, parts) = instance_in(&mut g, &up, IMG, 7, BASE, p);
+        let (key, parts) = instance_in(&mut g, &up, IMG, 7, BASE, p, t);
         assert!(key > 2);
         assert_eq!(parts, 2 << 16); // nothing broken
         let (_, _, sh) = g.fresh_inst.pop().unwrap();
         assert_eq!((sh.tris.len(), sh.hi[2]), (24, 12.0)); // the moved child decoded at its live pose
-        assert_eq!(instance_in(&mut g, &up, IMG, 7, BASE, p).0, key); // at rest: cached, not re-read
+        assert_eq!(instance_in(&mut g, &up, IMG, 7, BASE, p, later(1)).0, key); // at rest: cached, not re-read
         assert!(g.fresh_inst.is_empty());
         let mut b = posed(5.0);
-        assert_eq!(instance_in(&mut g, &FileMem { base: BASE, bytes: b.clone() }, IMG, 7, BASE, p).0, key); // same key
+        // moved again within POSE_REREAD of the last read (wind sway): the last shape stays, nothing decoded
+        assert_eq!(instance_in(&mut g, &FileMem { base: BASE, bytes: b.clone() }, IMG, 7, BASE, p, later(1)).0, key);
+        assert!(g.fresh_inst.is_empty());
+        assert_eq!(instance_in(&mut g, &FileMem { base: BASE, bytes: b.clone() }, IMG, 7, BASE, p, later(3)).0, key); // same key
         assert_eq!(g.fresh_inst.pop().unwrap().2.hi[2], 7.0); // re-read at the new pose
-        put(&mut b, 0x608, &0u64.to_le_bytes()); // the moved child broke off
-        let (k3, parts) = instance_in(&mut g, &FileMem { base: BASE, bytes: b }, IMG, 7, BASE, p);
+        put(&mut b, 0x608, &0u64.to_le_bytes()); // the moved child broke off: read at once
+        let (k3, parts) = instance_in(&mut g, &FileMem { base: BASE, bytes: b }, IMG, 7, BASE, p, later(3));
         assert_eq!((k3, parts), (key, 1 | 2 << 16));
         let sh = g.fresh_inst.pop().unwrap().2;
         assert_eq!((sh.tris.len(), sh.hi[2]), (12, 2.0)); // only the box child
-        assert_eq!(instance_in(&mut g, &rest, IMG, 7, BASE, p).0, 0); // back at rest, whole: model shape again
+        assert_eq!(instance_in(&mut g, &rest, IMG, 7, BASE, p, later(3)).0, 0); // back at rest, whole: model shape again
     }
 
     #[test]

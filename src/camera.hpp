@@ -51,6 +51,8 @@ void init(const vise_host_api_v1* host, const std::wstring& ini_path);
 
 // Tick, every frame while skating is ACTIVE (riding, bailing, or off-board with the board in hand).
 void update(const SvOutput& out);
+// 2026-12-13 diagnostic: the exposure system's phone bit (1 = GTA's phone is up), -1 when unreadable.
+int phone_up();
 
 // Tick: stop rendering (eases back to GTA's camera) and undo the vignette fix; the script camera is deactivated and
 // destroyed by idle_tick once the ease is done (2026-12-09 lifecycle).

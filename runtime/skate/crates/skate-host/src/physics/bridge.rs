@@ -1,6 +1,7 @@
 // Modified by xdyujx for GTA VI (vise-skate), 2026-12-09: SK8V overlay patch 0050 (velocity boost; GTA VI port); collision_shapes (debug view); WORLD_COLLISION (diagnostic switches; 2026-12-10 bit 2, body vs moving host bodies only). Apache-2.0, see runtime/NOTICE.
 use super::{GamePhysics, PlayerControls, SkaterRuntime};
 pub use super::skater::SkatevLaunch;
+pub use super::player_input::grind::GrindTraceFrame;
 use crate::{camera::CameraRuntime, graph_runtime::StockGraphs, input::ControllerInput};
 use bevy::prelude::*;
 use skate_data::skate_map::{Collision, Geometry, Rail, SkateMap};
@@ -54,6 +55,16 @@ pub static WORLD_COLLISION: std::sync::atomic::AtomicU32 = std::sync::atomic::At
 /// remote-actor contacts keep every volume).
 pub(super) fn retain_world_collision(volumes: &mut Vec<skate_core::physics::board_world::BoardWorldVolume>) {
     let mask = WORLD_COLLISION.load(std::sync::atomic::Ordering::Relaxed);
+    volumes.retain(|v| meets_world(v.body, mask));
+}
+
+/// As `retain_world_collision`, for the board's volumes. SkateV 2026-12-13 (boardslides, 5-0s and 50-50s fell through
+/// a 7.6 cm stair handrail top in 2-6 ticks): in a grind state the deck and trucks keep their world contacts whatever
+/// bit 1 says. They are what rests on the rail (the boardslide's deck, the 5-0's and 50-50's trucks); the wheels miss
+/// a top narrower than their track, so with bit 1 off (the plugin's riding mask, deck_coll_skating=0) only the grind
+/// force leaves held the board and it sank through the top. Retail keeps them in every state (mask 3).
+pub(super) fn retain_board_world_collision(volumes: &mut Vec<skate_core::physics::board_world::BoardWorldVolume>, grinding: bool) {
+    let mask = WORLD_COLLISION.load(std::sync::atomic::Ordering::Relaxed) | if grinding { 2 } else { 0 };
     volumes.retain(|v| meets_world(v.body, mask));
 }
 
@@ -172,12 +183,15 @@ impl Session {
         }
     }
     /// Swaps in collision built by `collision_builder`: the world the skater
-    /// rides, climbs and grinds from the next tick.
-    pub fn install_collision(&mut self, prepared: PreparedCollision) -> Result<(), String> {
-        self.physics
+    /// rides, climbs and grinds from the next tick. SkateV: returns the
+    /// replaced collision; dropping it frees the old world (O(triangles)), so
+    /// a host on a frame budget drops it on another thread.
+    pub fn install_collision(&mut self, prepared: PreparedCollision) -> Result<PreparedCollision, String> {
+        let (world, grind) = self
+            .physics
             .install_world(prepared.world, std::sync::Arc::clone(&prepared.grind))?;
         self.skater.trajectory.bind_grind_world(prepared.grind);
-        Ok(())
+        Ok(PreparedCollision { world, grind })
     }
     pub fn period(&self) -> f32 {
         self.physics.period().as_secs_f32()
@@ -275,7 +289,8 @@ impl Session {
     }
     /// SkateV: Skate's scoring publication for the host HUD (read-only).
     pub fn score(&self) -> crate::scoring_runtime::View {
-        self.skater.scoring.view()
+        let mut v = self.skater.scoring.view();
+        v
     }
     /// SkateV: the physical deck body (Skate world space): position and
     /// orientation quaternion [x, y, z, w], for host board presentation.
@@ -295,7 +310,7 @@ impl Session {
         let v = |x: skate_core::math::Vector3| [x.x, x.y, x.z];
         let mut board = super::colliders::world_volumes(&self.physics.board, &self.physics.settings);
         board.retain(|volume| self.skater.board_possession_live.volume_enabled(volume.body));
-        retain_world_collision(&mut board);
+        retain_board_world_collision(&mut board, self.skater.player_state.current().is_grind());
         // Err: a hat or an unfiltered volume group (the solve fails the same way): no skater shapes
         let mut skater = super::skeleton_colliders::world_volumes(&self.skater.skeleton, &self.skater.skeleton_collision)
             .unwrap_or_default();

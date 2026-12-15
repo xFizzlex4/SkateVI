@@ -47,6 +47,9 @@ void bind(HMODULE runtime_mod, void* rt);
 // faded (hides the panel). Reads the scorer, detects new tricks / landings / bails, publishes the panel, writes the
 // queued overlay-thread log lines.
 void tick(bool riding, bool paused);
+// Loading hold: while on, the panel shows LOADING (the runtime holds the physics until the
+// collision around the skater is in: a far marker return / teleport).
+void set_loading(bool on);
 
 // Plugin unload (no natives): joins the loader thread. Call after the overlay thread has stopped.
 void shutdown();

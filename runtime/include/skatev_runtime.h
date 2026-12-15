@@ -269,6 +269,7 @@ struct SvLifecycleState {
     float last_prepare_ms;
     float last_activate_ms;
     SvVec3 collision_center;        // installed working set, GTA space
+    std::uint32_t loading;          // 2026-12-13: physics held until collision around the skater installs (far teleport)
 };
 
 using SvLifecycleTrackFn = std::uint32_t(__cdecl*)(void*, const SvLifecycleTrack*);
@@ -355,6 +356,32 @@ static_assert(offsetof(SvHostTri, b) == 12);
 static_assert(offsetof(SvHostTri, c) == 24);
 static_assert(offsetof(SvHostTri, material) == 36);
 using SvSetHostWorldFn = std::uint32_t(__cdecl*)(void*, const SvHostTri*, std::uint32_t, SvVec3, std::uint32_t);
+
+// 2026-12-13 rail layer (optional export sv_set_host_rails): the host's emitted rails as their own set, apart from
+// the static triangles. strips: the rail strip triangles (GTA space, material low byte); vols: the clearance volumes
+// (inside = every plane gives nx*x + ny*y + nz*z + d <= 0; lo/hi its box; rail: the host's rail index, groups the
+// volumes of one rail). The runtime cuts the host's static triangles (never GTA's live ones) out of the volumes and
+// adds the strips; a rail change never rebuilds the static base. Each call replaces the set (empty withdraws it).
+// size = sizeof(SvRailSet). With this export the host must not cut or append rails in sv_set_host_world itself.
+// Returns 1 when queued.
+struct SvRailVol {
+    float planes[6][4];
+    float lo[3], hi[3];
+    std::uint32_t rail;
+};
+static_assert(sizeof(SvRailVol) == 124);
+struct SvRailSet {
+    std::uint32_t size;
+    std::uint32_t generation;
+    const SvHostTri* strips;
+    std::uint32_t strip_count;
+    const SvRailVol* vols;
+    std::uint32_t vol_count;
+};
+static_assert(sizeof(SvRailSet) == 40);
+static_assert(offsetof(SvRailSet, strips) == 8);
+static_assert(offsetof(SvRailSet, vols) == 24);
+using SvSetHostRailsFn = std::uint32_t(__cdecl*)(void*, const SvRailSet*);
 
 // sv_ground_at(rt, point, depth, out): the highest walkable GTA static
 // collision from 0.1 m above `point` to `depth` below it (the latest built
@@ -456,7 +483,8 @@ using SvPlayLineFn = std::uint32_t(__cdecl*)(void*, const char*);
 static_assert(sizeof(SvLifecycleTrack) == 24);
 static_assert(offsetof(SvLifecycleTrack, position) == 8);
 static_assert(offsetof(SvLifecycleTrack, heading_degrees) == 20);
-static_assert(sizeof(SvLifecycleState) == 56);
+static_assert(sizeof(SvLifecycleState) == 60);
+static_assert(offsetof(SvLifecycleState, loading) == 56);
 static_assert(offsetof(SvLifecycleState, skate_state) == 20);
 static_assert(offsetof(SvLifecycleState, last_prepare_ms) == 36);
 static_assert(offsetof(SvLifecycleState, collision_center) == 44);
@@ -789,3 +817,4 @@ static_assert(sizeof(SvBoardPose) == 528);
 static_assert(offsetof(SvBoardPose, entity) == 16);
 static_assert(offsetof(SvBoardPose, world) == 80);
 using SvGetBoardPoseFn = std::uint32_t(__cdecl*)(const void*, SvBoardPose*);
+

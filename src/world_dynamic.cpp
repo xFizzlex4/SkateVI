@@ -63,6 +63,12 @@
 namespace dynamic {
 namespace {
 
+// 2026-12-13 interaction reach (send loop): base reach, look-ahead time, how fast it shrinks, hysteresis
+constexpr float kReachR0 = 6.0f;
+constexpr float kReachH = 1.0f;
+constexpr float kReachDecay = 2.0f;  // m/s
+constexpr float kReachKeepM = 5.0f;
+
 namespace nh {
 constexpr uint64_t GET_PED_NEARBY_VEHICLES = 0x05DEF27D30079634ull;
 constexpr uint64_t GET_PED_NEARBY_PEDS = 0x8173B594DC070A03ull;
@@ -194,6 +200,13 @@ struct Track {
     bool have_body = false;
     bool present = false;         // in the last send
     ULONGLONG sent_tick = 0;      // `now` of the last send it was in
+    ULONGLONG posed_tick = 0;     // `now` of the last pose read (sent or not: lips and still-since use it)
+    // 2026-12-13 interaction reach: approach speed toward the skater from the distance change between frames (velocity
+    // is only read for bodies), and whether it was in reach last send (hysteresis)
+    float reach_dist = NAN;
+    ULONGLONG reach_t = 0;
+    float closing = 0;
+    bool in_reach = false;
     const char* why_absent = "";  // reason of the last absent tick
     uint32_t ticks_present = 0, ticks_absent = 0, drops = 0, returns = 0;
     ULONGLONG next_drop_log = 0;
@@ -242,6 +255,8 @@ struct Sec {
     uint32_t skipped_in_vehicle = 0, skipped_dead = 0, skipped_bad = 0;
     uint32_t hit_records = 0, impulses = 0, vanished = 0, dropped = 0;
     uint32_t fast_scans = 0, first_sent = 0, first_delay_ms_max = 0;  // 0.6.0
+    uint32_t out_of_reach_sum = 0;  // 2026-12-13 tracked and posed, not sent (interaction reach)
+    float reach_sum = 0;
     uint32_t exact_sum = 0, exact_tris_sum = 0, over_budget = 0, objects_listed = 0, obj_sum = 0;  // 2026-12-09 entity bounds
     // 2026-12-09 dynbounds: peds sent as body parts / columns / boxes (summed per tick), bone sets refused by reason,
     // models without the bones, parts summed, sv_set_ped_parts calls accepted / rejected, bone read time
@@ -256,7 +271,7 @@ struct Sec {
     uint32_t o_sent_sum = 0, o_p2a = 0, o_a2p = 0, o_follow_scans = 0, o_knocks = 0, o_slow = 0, o_knock_fail = 0;
     uint32_t o_fallen = 0;
     uint32_t o_evicted = 0, o_over_budget = 0;  // 2026-12-09 dynobj2
-    uint32_t m_reads = 0, m_lost = 0, f_reused = 0, k_guarded = 0;  // 2026-12-10 (user): movers / fixed / knock guard
+    uint32_t m_reads = 0, m_lost = 0, f_reused = 0, k_guarded = 0, r_reused = 0, r_woke = 0, o_near_added = 0;  // 2026-12-10 (user): movers / fixed / knock guard
     // 2026-12-14: full scans at the native's 256 cap (last where), bridge site scans and what they found
     uint32_t o_scan_capped = 0, site_scans = 0, site_found = 0;
     vise::Vec3 capped_at{NAN, NAN, NAN};
@@ -319,16 +334,38 @@ struct State {
     // 2026-12-14 (owner) bridge sites: bridges.tsv + bridge_poses.tsv (bounds cache), on radius = wcache_radius
     std::vector<bsite::Site> sites;
     float site_on = 96.0f;
+    // 2026-12-12: the prop scan in progress (begun and finished in one tick: an itemset must not outlive it);
+    // what the whole scan matched so far, its per-pool counts and engine-resolve budget, where it was centred
+    ebounds::ScanJob scan_job;
+    std::vector<const Track*> scan_taken;
+    int scan_counts[2] = {0, 0};
+    int scan_cover_budget = 0;
     uint64_t rails_hash = 0;
     bool rails_sent = false;
     size_t rails_count = 0;
+    // 2026-12-12 (user: "storing the lips by in game location and not relation to me"): lips by world pose. Key: the
+    // entity's model + its pose (10 cm / ~1 degree), so a prop that drops out of tracking and is found again under a
+    // new track id gives the same rail keys (run2: 40 of 144 lips came back under 2-3 ids, each a runtime rebuild).
+    struct LipSpot {
+        uint64_t model = 0;
+        vise::Vec3 origin{};
+        std::vector<rails::EntityRail> rails;
+        ULONGLONG confirmed = 0;
+        bool emitted = false;  // published last update (keeps it out to kLipKeepM past bnd_rails_radius)
+    };
+    std::unordered_map<uint64_t, LipSpot> lips;
+    std::unordered_map<uint64_t, std::vector<uint64_t>> lips_by_model;  // spot ids per model (rebuilt each update)
+    uint32_t lips_added = 0, lips_moved = 0, lips_gone = 0, lips_capped = 0;
     // 2026-12-09 vehicle-ragdoll: vehicle contacts ring (bail handoff), skater velocity this / previous tick
     VehContact veh_ring[kVehRing] = {};
     uint32_t veh_next = 0, veh_count = 0;
     SvVec3 sk_vel{NAN, NAN, NAN}, sk_vel_prev{NAN, NAN, NAN};
+    float reach = 0;          // 2026-12-13 interaction reach (m), see the send loop
+    ULONGLONG reach_t = 0;
     // 2026-12-11 bnd_props_all: per model archetype type flags (once an instance answered), models logged at first
     // load, unknown-shape ledger (plugins\skate\unknown-shapes.tsv, one row per model, rewritten every 30 s if changed)
     std::unordered_map<uint64_t, uint32_t> pa_flags;
+    std::unordered_map<uint64_t, int8_t> pa_verdict;  // 2026-12-12: extra_verdict's settled answer (0 / 1) per model
     std::unordered_set<uint64_t> pa_logged;
     struct Unknown {
         std::string name, first;
@@ -701,7 +738,8 @@ void mover_hinge(Track& t, float r[3], float f[3], float u[3]) {
 // Fills one body. Returns false (and counts why) when the entity is skipped.
 int mem_tris(uint64_t model);  // 2026-12-11 live prop shapes (below scan_props)
 
-bool make_body(Track& t, SvDynamicBody& b) {
+// light (2026-12-13 interaction reach): a pose for still-since / lips only, no angular velocity, no skitch bone
+bool make_body(Track& t, SvDynamicBody& b, bool light) {
     State& s = S();
     if (t.kind == kKindPed) {
         vise::NativeCall c;
@@ -818,6 +856,7 @@ bool make_body(Track& t, SvDynamicBody& b) {
         }
     }
     b.linear_velocity = {lv.x, lv.y, lv.z};
+    if (light) return true;
     if (s.cfg.angular) {
         const vise::Vec3 av = ent_v3(nh::GET_ENTITY_ROTATION_VELOCITY, t.h, "GET_ENTITY_ROTATION_VELOCITY");
         if (finite3(av)) b.angular_velocity = {av.x, av.y, av.z};
@@ -1034,7 +1073,10 @@ void log_hits_and_impulses(ULONGLONG now, void* rt) {
                     if (kind == kKindVehicle && mag > 0.0f && std::isfinite(mag))  // 2026-12-09 vehicle-ragdoll
                         note_vehicle_contact(ti->second, true, m.point,
                                              SvVec3{m.impulse.x / mag, m.impulse.y / mag, m.impulse.z / mag}, mag, now);
-                } else if (ti != s.tracks.end() && kind == kKindObject && ti->second.obj) {
+                } else if (ti != s.tracks.end() && kind == kKindObject && ti->second.obj &&
+                           std::isfinite(mag) && mag >= 2.0f) {
+                    // 2026-12-13 (user: props react while clearly not touched): a solved row of a contact predicted
+                    // ahead of the skater carries ~0 N s; only a real push knocks
                     obj_contact(ti->second, m.point, now);  // 2026-12-09 dynobj
                 }
             if (s.sec.impulses <= 6) {  // per second
@@ -1320,7 +1362,20 @@ void note_prop(void* rt, const ebounds::Obj& o) {
 // also needs 0x10 or the static-map set 0x3e and a longest side >= 0.3 m (no litter / lights / balls). The skip list
 // (bnd_props_all_skip) is checked first. 1 load, 0 never, -1 no answer yet (no instance / handle gone / resolve off /
 // dims not readable): not loaded, asked again next scan.
+int extra_verdict_uncached(const ebounds::Obj& o, int& budget);
+
+// 2026-12-12 (user: performance near props): the verdict depends on the model only (name, archetype flags, dims), so
+// a settled answer is kept per model: no lowercasing / name matching per object per scan. -1 (ask again) is not kept.
 int extra_verdict(const ebounds::Obj& o, int& budget) {
+    State& s = S();
+    const auto it = s.pa_verdict.find(o.model);
+    if (it != s.pa_verdict.end()) return it->second;
+    const int v = extra_verdict_uncached(o, budget);
+    if (v >= 0) s.pa_verdict.emplace(o.model, static_cast<int8_t>(v));
+    return v;
+}
+
+int extra_verdict_uncached(const ebounds::Obj& o, int& budget) {
     State& s = S();
     const ebounds::Cfg& bc = ebounds::cfg();
     if (bc.props_all_skip_keys.count(o.model)) return 0;
@@ -1519,21 +1574,79 @@ void note_unlisted_move(const Track& t, const ebounds::Obj& o, ULONGLONG now) {
 }
 
 // Full scan every bnd_props_ms: refresh handles, add new props (nearest first, bnd_props_max), count misses.
+// 2026-12-12 (user: "if the game ... has a built in way of keeping what's near me ... lean into that"): the game's own
+// object list confirms cached lip spots. Every scanned object (before the bnd_props_all gate, which tracks only a few
+// metres around / ahead of the skater) of a cached spot's model at its place keeps the spot alive.
+constexpr float kNearScanM = 10.0f;  // 2026-12-12: the second scan's radius when the game's list is full
+
+void lip_sighted(uint64_t model, const vise::Vec3& p, ULONGLONG now) {
+    State& s = S();
+    const auto it = s.lips_by_model.find(model);
+    if (it == s.lips_by_model.end()) return;
+    for (const uint64_t id : it->second) {
+        const auto l = s.lips.find(id);
+        if (l != s.lips.end() && dist3(l->second.origin, p) < 0.5f) l->second.confirmed = now;
+    }
+}
+
 void scan_props(const vise::Vec3& me, ULONGLONG now, void* rt) {
     State& s = S();
     const ebounds::Cfg& bc = ebounds::cfg();
-    if (!bc.on || !bc.props || now < s.next_obj_scan || !finite3(me)) return;
-    s.next_obj_scan = now + static_cast<ULONGLONG>(bc.props_ms);
-    s.notes_left = 4;  // 2026-12-11 live prop shapes: a model's read is a few hundred us; bounded per scan
+    if (!bc.on || !bc.props || !finite3(me)) return;
+    ebounds::ScanJob& job = s.scan_job;
+    if (!job.active) {
+        // 2026-12-13 interaction reach: standing still (under 1 m/s), the scan (10-20 ms spikes) runs every 2 s;
+        // moving again brings the next one within bnd_props_ms
+        const float sp = finite3({s.sk_vel.x, s.sk_vel.y, s.sk_vel.z})
+                             ? std::sqrt(s.sk_vel.x * s.sk_vel.x + s.sk_vel.y * s.sk_vel.y + s.sk_vel.z * s.sk_vel.z)
+                             : 99.0f;
+        const ULONGLONG every = static_cast<ULONGLONG>(sp < 1.0f ? std::max(bc.props_ms, 2000) : bc.props_ms);
+        if (s.next_obj_scan > now + every) s.next_obj_scan = now + every;
+        if (now < s.next_obj_scan) return;
+        s.next_obj_scan = now + every;
+        // shortcut: the scan reads at most 256 entities (enumeration order) within bnd_props_radius; a denser spot
+        // loses some, upgrade to a second small scan centred ahead if pa_seen sits at the cap
+        if (!ebounds::scan_begin(me, bc.props_radius, bc.props_all ? 256 : std::max(bc.props_max * 4, 64), job)) {
+            ++s.sec.o_scan_fail;  // a failed scan counts no misses
+            return;
+        }
+        s.notes_left = 4;  // 2026-12-11 live prop shapes: a model's read is a few hundred us; bounded per scan
+        s.scan_taken.clear();
+        s.scan_counts[0] = s.scan_counts[1] = 0;  // 2026-12-11 bnd_props_all: tracked listed props / extras
+        for (const auto& kv : s.tracks)
+            if (kv.second.obj) ++s.scan_counts[kv.second.extra];
+        s.scan_cover_budget = 16;  // engine resolves per scan for models whose archetype flags are not read yet
+        ++s.sec.o_scans;
+    }
+    // 2026-12-12: the whole list in this tick. Spread over ticks (64 entries a tick) the itemset broke: the first scan
+    // gave 131 of 256 and every later scan 0 entities, so no prop loaded for the session (run3 vise.log "object scan").
+    // An itemset lives within one tick: never keep one across ticks.
     std::vector<ebounds::Obj> objs;
-    // shortcut: scan_objects reads at most 256 entities (enumeration order) within bnd_props_radius; a denser spot
-    // loses some, upgrade to a second small scan centred ahead if pa_seen sits at the cap
-    int listed = -1;
-    if (!ebounds::scan_objects(me, bc.props_radius, bc.props_all ? 256 : std::max(bc.props_max * 4, 64), objs, &listed)) {
+    const int step = ebounds::scan_step(job, 1 << 30, objs);
+    if (step < 0) {
         ++s.sec.o_scan_fail;  // a failed scan counts no misses
+        s.scan_taken.clear();
         return;
     }
-    if (listed >= 256) ++s.sec.o_scan_capped, s.sec.capped_at = me;  // 2026-12-14: most items lost there
+    // 2026-12-12 (user: "why do we cap to 256?"): the game's query returns at most 256 entities, in its own order, not
+    // nearest first (run2 / run3 logged exactly 256). At the cap a second, small scan around the skater (same tick)
+    // makes sure what is near is seen; its objects not already listed are added.
+    if (job.count >= 256) {
+        ++s.sec.o_scan_capped;
+        s.sec.capped_at = me;
+        std::vector<ebounds::Obj> close_objs;
+        if (ebounds::scan_objects(me, kNearScanM, 256, close_objs)) {
+            for (const ebounds::Obj& o : close_objs) {
+                bool dup = false;
+                for (const ebounds::Obj& x : objs)
+                    if (x.h.lo == o.h.lo && x.h.hi == o.h.hi) {
+                        dup = true;
+                        break;
+                    }
+                if (!dup) objs.push_back(o), ++s.sec.o_near_added;
+            }
+        }
+    }
     // 2026-12-14 (owner) bridge sites: a 2 m scan at each active site's origin (never capped) finds its entity, however
     // far or dense; its movers join the list once (by handle), bind in obj_new and are refreshed like any listed prop
     for (const bsite::Site& st : s.sites) {
@@ -1553,27 +1666,26 @@ void scan_props(const vise::Vec3& me, ULONGLONG now, void* rt) {
         return propgate::in_gate(p.x - me.x, p.y - me.y, p.z - me.z, v.x, v.y, v.z, bc.props_all_near,
                                  bc.props_all_ahead_s, slack);
     };
-    int cover_budget = 16;  // engine resolves per scan for models whose archetype flags are not read yet
-    ++s.sec.o_scans;
+    int& cover_budget = s.scan_cover_budget;
     s.sec.objects_listed += static_cast<uint32_t>(objs.size());
     s.sec.o_found += static_cast<uint32_t>(objs.size());
     std::sort(objs.begin(), objs.end(),
               [&](const ebounds::Obj& a, const ebounds::Obj& b) { return dist3(a.pos, me) < dist3(b.pos, me); });
-    int counts[2] = {0, 0};  // 2026-12-11 bnd_props_all: tracked listed props / extras, bnd_props_max each
-    for (const auto& kv : s.tracks)
-        if (kv.second.obj) ++counts[kv.second.extra];
-    std::vector<const Track*> taken;
+    int* counts = s.scan_counts;  // bnd_props_max each
+    std::vector<const Track*>& taken = s.scan_taken;
     for (const ebounds::Obj& o : objs) {
         if (ramps::owns_entity(o.h)) continue;  // 2026-12-09 forge: ramps.cpp sends its exact triangles (no double)
+        lip_sighted(o.model, o.pos, now);  // 2026-12-12: the game still has it there
         if (o.extra) {  // 2026-12-11 bnd_props_all: kept inside the wide gate, loaded inside the narrow one
             ++s.sec.pa_seen;
             if (!gate(o.pos, 1.5f)) continue;  // an unmatched loaded one is dropped below
-            if (extra_excluded(o)) {
-                ++s.sec.pa_excluded;
-                continue;
-            }
+            // 2026-12-12: the model's verdict (cached per model) first, then the two per-object natives
             if (extra_verdict(o, cover_budget) != 1) {
                 ++s.sec.pa_refused;
+                continue;
+            }
+            if (extra_excluded(o)) {
+                ++s.sec.pa_excluded;
                 continue;
             }
         }
@@ -1599,6 +1711,7 @@ void scan_props(const vise::Vec3& me, ULONGLONG now, void* rt) {
         note_prop(rt, o);  // 2026-12-11 live prop shapes
         note_instance(rt, *t, o);  // 2026-12-11 damaged fragments
     }
+    if (step == 0) return;  // 2026-12-12: more of the scan next tick; misses once all of it was read
     // misses: a tracked prop well inside the scan radius that no scanned object matched
     for (auto it = s.tracks.begin(); it != s.tracks.end();) {
         Track& t = it->second;
@@ -1621,7 +1734,8 @@ void scan_props(const vise::Vec3& me, ULONGLONG now, void* rt) {
             it = next;
             continue;
         }
-        if (d < bc.props_radius - 1.0f && now >= t.follow_until) {  // a knocked prop is followed by its own scans
+        // 2026-12-12: inside the radius the scan covered (centred where it began: it spans a few ticks)
+        if (dist3(t.pos, job.at) < bc.props_radius - 1.0f && now >= t.follow_until) {  // a knocked prop: own scans
             ++s.sec.o_missed;
             if (++t.miss >= s.cfg.obj_miss_scans) {
                 ++s.sec.o_drop_miss;
@@ -1859,6 +1973,15 @@ void mover_tick(ULONGLONG now) {
 
 // The prop's body this tick: from its live pose, else the last one (the prop did not move while its handle is
 // stale; a knocked one is followed by obj_follow_tick). False = not sent (why_absent says why).
+// 2026-12-12 (user: performance near chairs etc.): a plain prop at rest is not re-read every tick (8 natives each:
+// DOES_ENTITY_EXIST, model, coords, velocity, 4 offsets): still for 1 s, not touched for 2 s, not knocked / followed.
+// The prop scan (bnd_props_ms) still reads its position: moved > 1 cm -> a full read, and the speed wakes it.
+bool resting(const Track& t, ULONGLONG now) {
+    return t.obj && t.tier == mover::kProp && t.have_body && t.axes_ok && t.still_since && now - t.still_since >= 1000 &&
+           !t.fallen && now >= t.follow_until && now >= t.ghost_until && t.knock_stage != 1 &&
+           (!t.last_hit || now - t.last_hit > 2000);
+}
+
 bool obj_body(Track& t, SvDynamicBody& b, ULONGLONG now) {
     State& s = S();
     if (t.fallen) {
@@ -1867,13 +1990,15 @@ bool obj_body(Track& t, SvDynamicBody& b, ULONGLONG now) {
     }
     bool ok = false;
     // 2026-12-10 (user): a fixed prop is read once; a scan that finds it displaced (> 1 cm) reads it again
-    const bool fixed_same = t.tier == mover::kFixed && t.have_body && dist3(t.pos, t.origin) < 0.01f;
+    const bool rest = resting(t, now);
+    const bool fixed_same = (t.tier == mover::kFixed || rest) && t.have_body && dist3(t.pos, t.origin) < 0.01f;
+    if (rest && !fixed_same && t.live) ++s.sec.r_woke;
     if (t.live && !fixed_same) {
-        ok = make_body(t, b);
+        ok = make_body(t, b, false);
         if (ok && t.tier == mover::kMover) mover_read(t, b, now);
         if (ok) t.body = b, t.have_body = true;
     }
-    if (fixed_same) ++s.sec.f_reused;
+    if (fixed_same) ++(rest ? s.sec.r_reused : s.sec.f_reused);
     if (!ok && t.have_body) {
         b = t.body;
         // 2026-12-10 (user): a mover keeps its derived turn speed between reads (zeroed by mover_read after 1 s still)
@@ -2160,7 +2285,8 @@ void obj_presence(ULONGLONG now) {
         if (t.present && !p) {
             ++t.drops;
             // 2026-12-11 bnd_props_all: an extra without a shape yet / over budget is left out on purpose (no box)
-            const bool expected = t.fallen || now < t.ghost_until || t.extra || t.promoted;  // 2026-12-11 bridge-static
+            const bool expected = t.fallen || now < t.ghost_until || t.extra || t.promoted ||  // 2026-12-11 bridge-static
+                                  !t.in_reach;  // 2026-12-13 interaction reach
             if (!expected) {
                 ++s.sec.o_p2a;
                 ++s.total_p2a;
@@ -2182,55 +2308,168 @@ void obj_presence(ULONGLONG now) {
 // ---- end 2026-12-09 dynobj -----------------------------------------------------------------------------------------
 
 // 2026-12-09 entity bounds: grind lips of still entities with exact templates -> world_rails (kind 3, keyed).
-void update_entity_rails(ULONGLONG now, bool active) {
+void update_entity_rails(const vise::Vec3& me, ULONGLONG now, bool active) {
     State& s = S();
     const ebounds::Cfg& bc = ebounds::cfg();
     if (!bc.on || !bc.rails) return;
-    if (!active) {
+    if (!active) {  // the cache stays: spots near the skater are confirmed again when skating resumes
         if (s.rails_sent) {
             rails::set_entity_rails({});
             s.rails_sent = false;
             s.rails_hash = 0;
             s.rails_count = 0;
+            for (auto& kv : s.lips) kv.second.emitted = false;
         }
         return;
     }
-    if (now < s.next_rails) return;
+    if (now < s.next_rails || !finite3(me)) return;
     s.next_rails = now + static_cast<ULONGLONG>(bc.rails_ms);
-    std::vector<rails::EntityRail> out;
-    uint64_t hash = 0xCBF29CE484222325ull;
-    for (const auto& key : s.sent_keys) {
-        auto it = s.tracks.find(key);
-        if (it == s.tracks.end()) continue;
-        const Track& t = it->second;
-        const bool shape = t.exact || (t.obj && ebounds::model(t.model) != nullptr);  // 2026-12-09 dynobj2
-        // 2026-12-10 (user): a moving mover has no lips (GET_ENTITY_VELOCITY may read 0 on a scripted / animated deck)
-        if (!shape || !t.axes_ok || t.dist > bc.rails_radius || !t.still_since || t.moving ||
-            now - t.still_since < static_cast<ULONGLONG>(bc.still_ms))
-            continue;
-        // 2026-12-11 (user: "the bridge rails are still blocking me"): never template lips on a mover. A gate arm's
-        // file holds the LOWERED boom (15 lips at 0.7-1.6 m across the road) while the raised memory shape collides
-        // [log build b]: the lips stood as solid tubes across the road. A static leaf gets the runtime's own rails.
-        if (t.obj && t.tier == mover::kMover) continue;
+    const auto q = [](float v, float step) { return static_cast<uint64_t>(static_cast<int64_t>(std::lround(v / step))); };
+    const auto mixh = [](uint64_t h, uint64_t v) {
+        h ^= v + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
+        return h * 0xBF58476D1CE4E5B9ull;
+    };
+    // a spot of the same model within this of an entity is that entity (it moved, or its pose key changed)
+    constexpr float kSame = 0.5f;
+    // a published spot stays published until this far past bnd_rails_radius (hysteresis, step 4)
+    constexpr float kLipKeepM = 15.0f;
+    // 2026-12-13 audit: spots a still entity holds this pass are never taken by drop_near. Two identical props within
+    // kSame (stacked chairs, pallets) each erased the other's new spot on every update before: a lip-set change, a
+    // host push and a runtime rebuild each time.
+    const auto spot_id = [&](const Track& t) {
+        uint64_t id = mixh(0xEBull, t.model);
+        id = mixh(id, q(t.origin.x, 0.1f)), id = mixh(id, q(t.origin.y, 0.1f)), id = mixh(id, q(t.origin.z, 0.1f));
+        id = mixh(id, q(t.ax[1][0], 0.02f)), id = mixh(id, q(t.ax[1][1], 0.02f)), id = mixh(id, q(t.ax[2][2], 0.02f));
+        return id & 0xFFFFFFFFFFFFull;  // 48 bits: key = EB | id | rail index
+    };
+    std::unordered_set<uint64_t> held;
+    auto drop_near = [&](uint64_t model, const vise::Vec3& p, uint64_t keep) {
+        for (auto it = s.lips.begin(); it != s.lips.end();) {
+            if (it->first != keep && !held.count(it->first) && it->second.model == model &&
+                dist3(it->second.origin, p) < kSame) {
+                ++s.lips_moved;
+                it = s.lips.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    };
+    // 1. tracked entities: a still one adds / confirms its spot, a moving / broken one takes its spot away. First the
+    // spots the still ones hold (`held`, see drop_near), then the changes.
+    // 2026-12-13 review: only tracks in this tick's send (make_body refreshed their still_since / origin / axes; the
+    // others, past dyn_max, keep stale state: a parked car that drove off while out of the send kept confirming its old
+    // spot). Unsent tracks neither hold, add nor take spots; their spots age out (step 2, far_fresh) unless seen.
+    const auto lip_track = [&](const Track& t, const ebounds::Model*& m) {
+        if (t.posed_tick != now) return false;  // 2026-12-13: posed this tick (sent or out of reach)
+        if (t.kind == kKindPed || !t.axes_ok) return false;
+        if (t.obj && t.tier == mover::kMover) return false;
+        m = ebounds::model(t.model);
+        return m && !m->rails.empty() && !orails::replaces_auto(t.model);
+    };
+    const auto holds = [&](const Track& t) {
+        const bool unstill = t.fallen || (t.knocked && now < t.follow_until) || !t.still_since || t.moving;
+        if (unstill) return false;
+        const bool shape = t.exact || (t.obj && ebounds::model(t.model) != nullptr);
+        const int need_ms = t.kind == kKindVehicle ? std::max(bc.still_ms, bc.rails_vehicle_still_ms) : bc.still_ms;
+        return shape && t.dist <= bc.rails_radius + kLipKeepM && now - t.still_since >= static_cast<ULONGLONG>(need_ms);
+    };
+    for (const auto& kv : s.tracks) {
+        const ebounds::Model* m = nullptr;
+        if (lip_track(kv.second, m) && holds(kv.second)) held.insert(spot_id(kv.second));
+    }
+    for (const auto& kv : s.tracks) {
+        const Track& t = kv.second;
+        if (t.posed_tick != now) continue;  // stale body state (see lip_track)
+        if (t.kind == kKindPed || !t.axes_ok) continue;
+        if (t.obj && t.tier == mover::kMover) continue;  // never template lips on a mover (2026-12-11 bridge rails)
         const ebounds::Model* m = ebounds::model(t.model);
         if (!m || m->rails.empty()) continue;
         if (orails::replaces_auto(t.model)) continue;  // 2026-12-09 rail-editor: the user's rails replace these lips
-        // the key moves with the entity: 10 cm / ~1 degree steps replace its rails
-        const auto q = [](float v, float step) { return static_cast<uint64_t>(static_cast<int64_t>(std::lround(v / step))); };
-        uint64_t ph = q(t.origin.x, 0.1f) * 73856093ull ^ q(t.origin.y, 0.1f) * 19349663ull ^ q(t.origin.z, 0.1f) * 83492791ull ^
-                      q(t.ax[1][0], 0.02f) * 2654435761ull ^ q(t.ax[1][1], 0.02f) * 40503ull ^ q(t.ax[2][2], 0.02f) * 97ull;
-        ph &= 0xFFFFFFull;
+        const bool unstill = t.fallen || (t.knocked && now < t.follow_until) || !t.still_since || t.moving;
+        if (unstill) {
+            drop_near(t.model, t.origin, 0);
+            if (dist3(t.pos, t.origin) >= kSame) drop_near(t.model, t.pos, 0);
+            continue;
+        }
+        const bool shape = t.exact || (t.obj && ebounds::model(t.model) != nullptr);  // 2026-12-09 dynobj2
+        // 2026-12-12 (run3: 401 lip-set changes from traffic stopping at lights, each a host push and a runtime rebuild):
+        // a vehicle needs bnd_rails_vehicle_still_ms (parked), props bnd_rails_still_ms
+        const int need_ms = t.kind == kKindVehicle ? std::max(bc.still_ms, bc.rails_vehicle_still_ms) : bc.still_ms;
+        // confirmed out to the keep range, so a published spot past bnd_rails_radius stays fresh (step 4)
+        if (!shape || t.dist > bc.rails_radius + kLipKeepM || now - t.still_since < static_cast<ULONGLONG>(need_ms)) continue;
+        const uint64_t id = spot_id(t);
+        auto it = s.lips.find(id);
+        if (it != s.lips.end()) {
+            it->second.confirmed = now;
+            continue;
+        }
+        drop_near(t.model, t.origin, id);  // the same entity at an older pose
+        State::LipSpot sp;
+        sp.model = t.model;
+        sp.origin = t.origin;
+        sp.confirmed = now;
         for (size_t i = 0; i < m->rails.size() && i < 255; ++i) {
             rails::EntityRail er{};
             to_world(t, m->rails[i].a, er.a);
             to_world(t, m->rails[i].b, er.b);
             er.width = bc.rail_width;
-            er.key = (0xEBull << 56) | (static_cast<uint64_t>(t.id & 0xFFFFFFu) << 32) | (ph << 8) | i;
+            er.key = (0xEBull << 56) | (id << 8) | i;
             char src[96];
             std::snprintf(src, sizeof(src), "%s#%u.%zu", m->name.c_str(), t.id, i);
             er.src = src;
+            sp.rails.push_back(std::move(er));
+        }
+        s.lips.emplace(id, std::move(sp));
+        ++s.lips_added;
+    }
+    // 2. near the skater every cached spot must be confirmed: nothing still there for bnd_rails_gone_ms -> it is gone
+    for (auto it = s.lips.begin(); it != s.lips.end();) {
+        const State::LipSpot& sp = it->second;
+        if (dist3(sp.origin, me) < bc.rails_confirm_m && now - sp.confirmed > static_cast<ULONGLONG>(bc.rails_gone_ms)) {
+            ++s.lips_gone;
+            it = s.lips.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    // 3. size cap: the farthest spots go
+    if (s.lips.size() > static_cast<size_t>(bc.rails_cache_max)) {
+        std::vector<std::pair<float, uint64_t>> far_list;
+        far_list.reserve(s.lips.size());
+        for (const auto& kv : s.lips) far_list.emplace_back(dist3(kv.second.origin, me), kv.first);
+        const size_t n = s.lips.size() - static_cast<size_t>(bc.rails_cache_max);
+        std::partial_sort(far_list.begin(), far_list.begin() + static_cast<std::ptrdiff_t>(n), far_list.end(),
+                          [](const auto& x, const auto& y) { return x.first > y.first; });
+        for (size_t i = 0; i < n; ++i) s.lips.erase(far_list[i].second);
+        s.lips_capped += static_cast<uint32_t>(n);
+    }
+    s.lips_by_model.clear();
+    for (const auto& kv : s.lips) s.lips_by_model[kv.second.model].push_back(kv.first);
+    // 4. emit the cached spots within bnd_rails_radius (in key order: the hash does not depend on map order). 2026-12-13
+    // audit: beyond bnd_rails_confirm_m (where step 2 does not judge spots) only spots confirmed within 10 x
+    // bnd_rails_gone_ms (30 s): a parked car that left while untracked kept its lips, and their clearance volumes kept
+    // cutting the ground, until the skater came within 12 m. A far object a capped scan misses now and then stays.
+    // 2026-12-13 (run 8: 30 rail-layer installs in 90 s at one stair, 7-9 parked entities crossing 30 m as the skater
+    // moved about): a published spot stays published out to bnd_rails_radius + kLipKeepM.
+    const ULONGLONG far_fresh = 10ull * static_cast<ULONGLONG>(bc.rails_gone_ms);
+    std::vector<const State::LipSpot*> emit;
+    for (auto& kv : s.lips) {
+        const float d = dist3(kv.second.origin, me);
+        const float reach = kv.second.emitted ? bc.rails_radius + kLipKeepM : bc.rails_radius;
+        kv.second.emitted = !kv.second.rails.empty() && d <= reach &&
+                            (d < bc.rails_confirm_m || now - kv.second.confirmed <= far_fresh);
+        if (kv.second.emitted) emit.push_back(&kv.second);
+    }
+    std::sort(emit.begin(), emit.end(), [](const State::LipSpot* x, const State::LipSpot* y) { return x->rails[0].key < y->rails[0].key; });
+    std::vector<rails::EntityRail> out;
+    uint64_t hash = 0xCBF29CE484222325ull;
+    size_t entities = 0;
+    for (const State::LipSpot* sp : emit) {
+        if (sp->rails.empty()) continue;
+        ++entities;
+        for (const rails::EntityRail& er : sp->rails) {
             hash = (hash ^ er.key) * 0x100000001B3ull;
-            out.push_back(std::move(er));
+            out.push_back(er);
         }
     }
     // refresh every bnd_rails_ms even when unchanged (world_rails drops stale kind-3 rails)
@@ -2238,8 +2477,10 @@ void update_entity_rails(ULONGLONG now, bool active) {
     s.rails_sent = true;
     if (hash != s.rails_hash) {
         s.rails_hash = hash;
-        DLOGI("entity rails: %zu lips on %s still entities within %.0f m (were %zu)", out.size(),
-              out.empty() ? "no" : "the", bc.rails_radius, s.rails_count);
+        DLOGI("entity rails: %zu lips on %zu still entities within %.0f m (were %zu); lip cache %zu spots (since start: "
+              "%u added, %u moved, %u gone, %u over bnd_rails_cache_max)",
+              out.size(), entities, bc.rails_radius, s.rails_count, s.lips.size(), s.lips_added, s.lips_moved,
+              s.lips_gone, s.lips_capped);
         s.rails_count = out.size();
     }
 }
@@ -2430,12 +2671,14 @@ bool tick(const vise::NativeHandle& player, bool skating, HMODULE rt_mod, void* 
                   static_cast<unsigned long long>(s.total_sends), static_cast<unsigned long long>(s.total_hits),
                   static_cast<unsigned long long>(s.total_impulses), static_cast<unsigned long long>(s.total_vanished));
             for (auto& kv : s.tracks) keep_release(kv.second);  // 2026-12-09 keep cars: hand them back
+            ebounds::scan_abort(s.scan_job);  // 2026-12-12: its matched tracks are gone
+            s.scan_taken.clear();
             s.tracks.clear();
             s.by_id.clear();
             s.sent_keys.clear();  // 2026-12-09 entity bounds
             for (bsite::Site& st : s.sites) st.active = false, st.bound = 0, st.gen = 0;  // 2026-12-14 bridge sites
         }
-        update_entity_rails(now, false);  // 2026-12-09 entity bounds: withdraw entity rails
+        update_entity_rails(vise::Vec3{}, now, false);  // 2026-12-09 entity bounds: withdraw entity rails
         if (s.sent_nonzero && rt) {  // withdraw the bodies
             if (!send(rt, nullptr, 0)) return false;
         }
@@ -2490,7 +2733,8 @@ bool tick(const vise::NativeHandle& player, bool skating, HMODULE rt_mod, void* 
         if (t.obj) {  // 2026-12-09 dynobj: a stale handle keeps the prop (last pose); scans decide when it is gone
             bool live = t.scanned == now;
             // 2026-12-10 (user): a fixed prop with a body is not re-checked between scans (read once)
-            if (!live && !t.stale && t.h.valid() && !(t.tier == mover::kFixed && t.have_body)) {
+            // 2026-12-12: nor a plain prop at rest (resting): the next scan refreshes its handle and position
+            if (!live && !t.stale && t.h.valid() && !(t.tier == mover::kFixed && t.have_body) && !resting(t, now)) {
                 live = ent_bool(nh::DOES_ENTITY_EXIST, t.h, "DOES_ENTITY_EXIST");
                 if (live) {  // a recycled handle would name another entity: the model must still match
                     vise::NativeCall mc;
@@ -2540,6 +2784,16 @@ bool tick(const vise::NativeHandle& player, bool skating, HMODULE rt_mod, void* 
         } else {
             t.dist = 1e9f;
         }
+        // interaction reach: closing speed (both moving), decaying so a frame without motion does not drop it at once
+        if (t.dist < 1e8f && std::isfinite(t.reach_dist) && now > t.reach_t) {
+            const float c = (t.reach_dist - t.dist) * 1000.0f / static_cast<float>(now - t.reach_t);
+            const float keep = std::exp(-static_cast<float>(now - t.reach_t) * 0.001f / 0.22f);  // frame-rate independent
+            t.closing = std::max(std::clamp(c, 0.0f, 80.0f), t.closing * keep);
+        } else {
+            t.closing = 0;
+        }
+        t.reach_dist = t.dist < 1e8f ? t.dist : NAN;
+        t.reach_t = now;
         if ((t.kind == kKindVehicle && s.cfg.keep_cars) || (t.kind == kKindPed && s.cfg.keep_peds)) {  // keep cars / peds
             if (t.keep == 0 && t.dist <= s.cfg.keep_radius) keep_claim(t);
             else if (t.keep == 1 && t.dist > s.cfg.keep_radius * 2.0f) keep_release(t);
@@ -2557,6 +2811,20 @@ bool tick(const vise::NativeHandle& player, bool skating, HMODULE rt_mod, void* 
         ++it;
     }
     std::sort(nearby.begin(), nearby.end(), [](const Track* a, const Track* b) { return a->dist < b->dist; });
+    // 2026-12-13 interaction reach (user: "let the rest of the game operate as is and we calculate as I interact"):
+    // only what can reach the skater within kReachH goes to the physics. Everything nearby is still tracked and posed
+    // (lips, still-since, movers), so an entity entering reach costs nothing new. The reach shrinks slowly
+    // (kReachDecay) so a bail keeps what the fling can reach.
+    {
+        const float sp = finite3({s.sk_vel.x, s.sk_vel.y, s.sk_vel.z})
+                             ? std::sqrt(s.sk_vel.x * s.sk_vel.x + s.sk_vel.y * s.sk_vel.y + s.sk_vel.z * s.sk_vel.z)
+                             : 0.0f;
+        const float want = std::min(kReachR0 + sp * kReachH, s.cfg.radius);
+        const float dt = s.reach_t && now > s.reach_t ? static_cast<float>(now - s.reach_t) * 0.001f : 0.0f;
+        s.reach = std::max(want, s.reach - kReachDecay * dt);
+        s.reach_t = now;
+    }
+    uint32_t out_of_reach = 0;
     s.bodies.clear();
     s.sent_keys.clear();       // 2026-12-09 entity bounds
     int exact_tris = 0;        // 2026-12-09 entity bounds: template triangles in this send (nearest first)
@@ -2574,8 +2842,30 @@ bool tick(const vise::NativeHandle& player, bool skating, HMODULE rt_mod, void* 
     uint32_t installed = 0;  // 2026-12-11 bridge-static: the runtime's installed area's host push (handover)
     auto ig = [&] { installed = s.installed_gen(rt); };
     if (s.installed_gen && !guarded(ig)) s.installed_gen = nullptr;
+    int posed_out = 0;  // cars posed out of reach (with `taken`, never more pose reads than dyn_max)
     for (Track* t : nearby) {
         const bool plain_prop = t->obj && t->tier != mover::kMover;
+        {  // interaction reach, decided before any read; movers (bridges, lifts) always go: their static copy is
+           // handed over below
+            const bool mover = t->obj && t->tier == mover::kMover;
+            const float eff = t->dist - t->closing * kReachH;
+            t->in_reach = mover || eff <= s.reach || (t->in_reach && eff <= s.reach + kReachKeepM);
+            if (!t->in_reach) {
+                static constexpr const char* kOut = "out of reach (cannot meet the skater within 1 s)";
+                t->why_absent = kOut;
+                ++out_of_reach;
+                // peds: no lips, and reactions read peds within react_bump_near_m (always in reach): nothing to read
+                if (t->kind == kKindPed) continue;
+                // cars / props: a light pose keeps still-since and the lip cache current
+                if (!t->obj && taken + posed_out >= s.cfg.max_bodies) continue;
+                SvDynamicBody lb{};
+                if (t->obj ? obj_body(*t, lb, now) : make_body(*t, lb, true)) {
+                    t->posed_tick = now;
+                    posed_out += !t->obj;
+                }
+                continue;
+            }
+        }
         if (plain_prop && props_left <= 0) continue;
         if (!t->obj && taken >= s.cfg.max_bodies) continue;  // 2026-12-09 dynobj: props have their own cap
         SvDynamicBody b{};
@@ -2591,9 +2881,10 @@ bool tick(const vise::NativeHandle& player, bool skating, HMODULE rt_mod, void* 
                 t->why_absent = kStatic;
                 continue;
             }
-        } else if (!make_body(*t, b)) {
+        } else if (!make_body(*t, b, false)) {
             continue;
         }
+        t->posed_tick = now;
         if (t->kind == kKindPed) {  // 2026-12-09 dynbounds: body parts / column instead of the box
             t->ped_shape = 0;
             if (parts_on) {
@@ -2686,12 +2977,14 @@ bool tick(const vise::NativeHandle& player, bool skating, HMODULE rt_mod, void* 
     s.sec.parts_sum += static_cast<uint32_t>(s.parts.size());
     s.sec.bodies_sum += n;
     s.sec.bodies_max = std::max(s.sec.bodies_max, n);
+    s.sec.out_of_reach_sum += out_of_reach;
+    s.sec.reach_sum += s.reach;
     s.sec.veh_sum += veh;
     s.sec.ped_sum += peds;
     s.sec.exact_sum += exact;                                  // 2026-12-09 entity bounds
     s.sec.exact_tris_sum += static_cast<uint32_t>(exact_tris);
     s.sec.obj_sum += objs;
-    update_entity_rails(now, true);
+    update_entity_rails(me, now, true);
     try {
         log_hits_and_impulses(now, rt);
     } catch (int) {
@@ -2730,12 +3023,13 @@ bool tick(const vise::NativeHandle& player, bool skating, HMODULE rt_mod, void* 
         DLOGI("1 s: %u list reads (game listed %u vehicles, %u peds%s), %zu tracked | sent %u times, avg %.1f bodies "
               "(%.1f vehicles, %.1f peds), max %u; accepted %u, rejected %u (last %u -> %u) | skipped: %u in vehicles, "
               "%u dead, %u bad | hit records %u, impulses %u, vanished %u, dropped %u | %u fast list reads, %u newly "
-              "sent (max %u ms from first listing) | %.0f us per tick avg, %.0f max",
+              "sent (max %u ms from first listing) | %.0f us per tick avg, %.0f max | reach avg %.1f m, %.1f nearby "
+              "left out of reach",
               c.scans, c.listed_veh, c.listed_ped, c.list_fail ? ", SOME LISTS UNREADABLE" : "", s.tracks.size(),
               c.sends, c.bodies_sum / tk, c.veh_sum / tk, c.ped_sum / tk, c.bodies_max, c.accepted_calls,
               c.rejected_calls, s.last_sent, s.last_ret, c.skipped_in_vehicle, c.skipped_dead, c.skipped_bad,
               c.hit_records, c.impulses, c.vanished, c.dropped, c.fast_scans, c.first_sent, c.first_delay_ms_max,
-              c.us_sum / tk, c.us_max);
+              c.us_sum / tk, c.us_max, c.reach_sum / tk, c.out_of_reach_sum / tk);
         if (s.cfg.keep_cars || s.cfg.keep_peds) {  // 2026-12-09 keep cars / peds
             DLOGI("1 s keep cars + peds (radius %.0f m): claimed %u (read back as mission entity), claim failed %u, released "
                   "%u, left alone (already mission) %u, held now %u; totals claimed %llu released %llu",
@@ -2763,16 +3057,17 @@ bool tick(const vise::NativeHandle& player, bool skating, HMODULE rt_mod, void* 
                   c.o_live_ticks, c.o_stale_ticks, c.o_reused, c.o_p2a, c.o_a2p,
                   static_cast<unsigned long long>(s.total_p2a), static_cast<unsigned long long>(s.total_a2p), c.o_knocks,
                   c.o_slow, c.o_knock_fail, c.o_follow_scans, c.o_fallen, c.o_evicted, c.o_over_budget);
-            DLOGI("1 s movers: %u re-finds (%u lost) | fixed props: %u sends from the read-once pose | knocks refused "
-                  "(mover / fixed / over react_knock_max_m): %u",
-                  c.m_reads, c.m_lost, c.f_reused, c.k_guarded);
+            DLOGI("1 s movers: %u re-finds (%u lost) | fixed props: %u sends from the read-once pose | props at rest: %u "
+                  "sends from the last pose, %u woken (a scan found them moved) | knocks refused (mover / fixed / over "
+                  "react_knock_max_m): %u | scans at the game's 256 cap: %u (last at %.1f, %.1f; +%u objects from the 10 m scan)",
+                  c.m_reads, c.m_lost, c.f_reused, c.r_reused, c.r_woke, c.k_guarded, c.o_scan_capped, c.capped_at.x,
+                  c.capped_at.y, c.o_near_added);
             uint32_t on = 0, emit = 0, dyn = 0, bound = 0;  // 2026-12-14 (owner) bridge sites
             for (const bsite::Site& st : s.sites)
                 if (st.active) ++on, emit += site_emits(st), dyn += st.dyn, bound += st.bound != 0;
             DLOGI("1 s bridges: %u sites active (%u static in the host world, %u dynamic, %u bound to an entity) | %u site "
-                  "scans found %u entities the full scan missed | %u full scans at the 256 cap (most items lost; last at "
-                  "%.1f, %.1f)",
-                  on, emit, dyn, bound, c.site_scans, c.site_found, c.o_scan_capped, c.capped_at.x, c.capped_at.y);
+                  "scans found %u entities the full scan missed",
+                  on, emit, dyn, bound, c.site_scans, c.site_found);
         }
         if (s.cfg.ped_parts)  // 2026-12-09 dynbounds
             DLOGI("1 s peds: %s; avg %.1f peds as body parts, %.1f as columns, %.1f as boxes, %.1f parts; "

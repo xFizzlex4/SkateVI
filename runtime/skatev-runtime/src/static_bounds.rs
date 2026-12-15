@@ -608,6 +608,7 @@ pub fn mode() -> &'static str {
     match std::env::var("SKATEV_LIVE_STATIC_BOUNDS").as_deref() {
         Ok("shadow") => "shadow",
         Ok("on") => "on",
+        Ok("tiles") => "tiles",
         _ => "off",
     }
 }
@@ -733,13 +734,19 @@ pub struct Merge {
 /// where live has no floor. Tile walls and tile floor that live already covers are dropped. Per 2 m point rather than
 /// per cell: a single missing piece then costs only its own footprint in tiles, and duplicate floor stays rare.
 pub fn merge(live: &[Tri3], fail_boxes: &[[f32; 4]], host: &crate::world::HostWorld, c: [f32; 2], half: f32) -> (Vec<svwc::Tri>, Merge) {
-    let top = coverage(live.iter().copied(), c, half);
+    // 2026-12-12 (run3, the ss_24 park under an overpass): every live floor level per lattice point, not only the top
+    // one. A tile floor goes only where live has a floor at its own height (MERGE_DZ); before, a ceiling / roof above
+    // (any height) dropped the tile floor, and a hole in the live floor under it became a hole in the area (fell
+    // through at (-989, 156) where the tile had floor).
+    let levels = floor_levels(live.iter().copied(), c, half);
+    let has = |k: usize| !levels[k][0].is_nan();
+    let near = |k: usize, z: f32| levels[k].iter().any(|l| (l - z).abs() <= MERGE_DZ);
     let n = (2.0 * half / GRID) as usize;
     let point = |k: usize| [c[0] - half + GRID * (0.5 + (k % n) as f32), c[1] - half + GRID * (0.5 + (k / n) as f32)];
     let mut live_cells = std::collections::BTreeSet::new();
     let mut fallback = std::collections::BTreeSet::new();
-    for (k, z) in top.iter().enumerate() {
-        if z.is_nan() {
+    for k in 0..levels.len() {
+        if !has(k) {
             fallback.insert(cell_of(point(k)));
         } else {
             live_cells.insert(cell_of(point(k)));
@@ -764,9 +771,11 @@ pub fn merge(live: &[Tri3], fail_boxes: &[[f32; 4]], host: &crate::world::HostWo
             true
         } else {
             let mut hole = false;
-            let floor = floor_points(&t.v, c, half, |k, _| hole |= top[k].is_nan());
+            let floor = floor_points(&t.v, c, half, |k, z| hole |= !near(k, z));
             match point_at(centroid(&t.v), c, half) {
-                Some(k) => floor && (hole || top[k].is_nan()),
+                // compare at the lattice point itself: the tile's plane height there, not its centroid's (2026-12-12
+                // audit: up to 1.4 m away, so on banks / bowl walls small tile copies of live floor were kept)
+                Some(k) => floor && (hole || !near(k, plane_z(&t.v, point(k)))),
                 None => true, // beyond the lattice: the area's outer edge, keep
             }
         };
@@ -783,6 +792,17 @@ pub fn merge(live: &[Tri3], fail_boxes: &[[f32; 4]], host: &crate::world::HostWo
     (out, m)
 }
 
+/// The height of `t`'s plane over `p` (the centroid's for a vertical triangle: those are not floor anyway).
+fn plane_z(t: &Tri3, p: [f32; 2]) -> f32 {
+    let (a, b, c) = (t[0], t[1], t[2]);
+    let (u, v) = ([b[0] - a[0], b[1] - a[1], b[2] - a[2]], [c[0] - a[0], c[1] - a[1], c[2] - a[2]]);
+    let n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+    if n[2].abs() < 1e-6 {
+        return (a[2] + b[2] + c[2]) / 3.0;
+    }
+    a[2] - (n[0] * (p[0] - a[0]) + n[1] * (p[1] - a[1])) / n[2]
+}
+
 fn tri_hash(t: &svwc::Tri) -> u64 {
     let mut h = t.material as u64 ^ 0x9E37_79B9_7F4A_7C15;
     for c in t.v.iter().flatten() {
@@ -796,7 +816,8 @@ fn tri_hash(t: &svwc::Tri) -> u64 {
 /// range) and entity rails are windows that follow the skater, so riding inside one park swapped a few rails at their
 /// edges every few seconds: 120 asked park rebuilds in the 2026-12-11 build-b ride, none of them near the skater.
 /// Tiles are not gated: tile floor where live has none is asked as soon as it is pushed (ahead of the skater); the
-/// plugin's sticky tile window keeps it from churning.
+/// plugin's sticky tile window keeps it from churning. Tile pieces the plugin's rail clearance cut (material bit 29,
+/// 2026-12-12) are gated here: they change with the rails.
 pub const HOST_NEAR: f32 = 24.0;
 
 /// The rebuild reason of a still mover added or removed (asked at once, no gap: the plugin keeps or drops the leaf's
@@ -822,10 +843,59 @@ pub fn host_sig(host: &crate::world::HostWorld, cells: &[(i32, i32)], at: [f32; 
             }
             other = other.wrapping_add(tri_hash(t));
         } else if cells.binary_search(&cell_of(centroid(&t.v))).is_ok() {
+            // 2026-12-12: a tile piece cut by the plugin's rail clearance changes whenever the rails do: gated like them
+            if host.clipped.get(i).copied().unwrap_or(false) && near(0).hypot(near(1)) > HOST_NEAR {
+                continue;
+            }
             tiles = tiles.wrapping_add(tri_hash(t));
         }
     }
     (other, tiles, movers)
+}
+
+/// live_static_bounds=tiles (2026-12-13): world-cache tile triangles the plugin did not cut count only this close (XY)
+/// to the skater. Tiles entering the push ahead of the skater are picked up by the recentre (`request_centre_floor`);
+/// a tile change here is a tile loaded or capped where they ride.
+pub const TILE_NEAR: f32 = 40.0;
+/// Tiles mode: tile floor changing this close to the skater rebuilds at once, whatever the gap (a tile loaded under
+/// them after a start / teleport, or pushed only as they crossed into its cell; the tiles are the only floor).
+pub const TILE_URGENT: f32 = 16.0;
+
+/// `host_sig` for tiles-only areas: (non-tile triangles and cut tile pieces within `HOST_NEAR` of `at`, other tile
+/// triangles within `TILE_NEAR`, still movers anywhere, other tile triangles within `TILE_URGENT`).
+pub fn host_sig_tiles(host: &crate::world::HostWorld, at: [f32; 2]) -> (u64, u64, u64, u64) {
+    let (mut other, mut tiles, mut movers, mut urgent) = (0u64, 0u64, 0u64, 0u64);
+    // 2026-12-13 review: a loaded tile never changes, so the tile parts are the set of tile cells near the skater (a
+    // clearance cut moves triangles out of a tile, which `other` sees within HOST_NEAR, gap-limited like rails)
+    for &(cx, cy) in &host.cells {
+        let (lo, hi) = ([cx as f32 * CELL, cy as f32 * CELL], [(cx + 1) as f32 * CELL, (cy + 1) as f32 * CELL]);
+        let d = (at[0] - at[0].clamp(lo[0], hi[0])).hypot(at[1] - at[1].clamp(lo[1], hi[1]));
+        let h = ((cx as u32 as u64) << 32 | cy as u32 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xC2B2_AE3D_27D4_EB4F;
+        let h = (h ^ (h >> 31)).wrapping_mul(0xff51_afd7_ed55_8ccd);
+        if d <= TILE_NEAR {
+            tiles = tiles.wrapping_add(h);
+            if d <= TILE_URGENT {
+                urgent = urgent.wrapping_add(h);
+            }
+        }
+    }
+    for (i, t) in host.tris.iter().enumerate() {
+        if host.mover.get(i).copied().unwrap_or(false) {
+            movers = movers.wrapping_add(tri_hash(t));
+            continue;
+        }
+        let near = |k: usize| {
+            let (lo, hi) = (t.v.iter().map(|p| p[k]).fold(f32::MAX, f32::min), t.v.iter().map(|p| p[k]).fold(f32::MIN, f32::max));
+            (at[k] - at[k].clamp(lo, hi)).abs()
+        };
+        let d = near(0).hypot(near(1));
+        let tile = host.tile.get(i).copied().unwrap_or(false);
+        let cut = host.clipped.get(i).copied().unwrap_or(false);
+        if (!tile || cut) && d <= HOST_NEAR {
+            other = other.wrapping_add(tri_hash(t));
+        }
+    }
+    (other, tiles, movers, urgent)
 }
 
 /// The last merged build: what it read and what of the host set it depends on.
@@ -846,6 +916,8 @@ struct OnState {
     target: Option<[f32; 2]>,
     host: Option<Arc<crate::world::HostWorld>>,
     built: Option<Built>,
+    /// live_static_bounds=tiles: no store; areas are tiles-only and host pushes are gated by `host_sig_tiles`.
+    tiles_only: bool,
     /// Builds recorded so far (a rebuild is asked at most once per build).
     builds: u64,
 }
@@ -860,10 +932,13 @@ pub struct On {
 
 impl On {
     pub fn start(log: crate::worker::Log) -> Option<Arc<On>> {
-        if mode() != "on" {
-            return None;
-        }
+        let tiles_only = match mode() {
+            "on" => false,
+            "tiles" => true,
+            _ => return None,
+        };
         let on = Arc::new(On { state: Default::default(), rebuild: Default::default(), log });
+        on.state.lock().unwrap().tiles_only = tiles_only;
         let me = on.clone();
         let spawned = std::thread::Builder::new().name("skatev-live-bounds".into()).spawn(move || me.run());
         if let Err(e) = spawned {
@@ -883,6 +958,9 @@ impl On {
     }
 
     fn run(self: Arc<Self>) {
+        if self.tiles_only() {
+            return self.run_tiles();
+        }
         if find_image().is_none() {
             return self.off("no 1.0.2.1 image (PE size 0x0B06D000 / timestamp 0x6AF783D4) among the loaded modules");
         }
@@ -993,10 +1071,76 @@ impl On {
         s.store.filter(|_| s.stable && !s.disabled)
     }
 
-    /// Host pushes rebuild only through this thread's signature check (a merged area is installed and usable).
+    /// Host pushes rebuild only through this thread's signature check (a merged area is installed and usable; tiles
+    /// mode: a tiles-only area is built).
     pub fn gates_host(&self) -> bool {
         let s = self.state.lock().unwrap();
-        s.store.is_some() && s.stable && !s.disabled && s.built.is_some()
+        (s.tiles_only || s.store.is_some() && s.stable) && !s.disabled && s.built.is_some()
+    }
+
+    /// live_static_bounds=tiles (2026-12-13).
+    pub fn tiles_only(&self) -> bool {
+        self.state.lock().unwrap().tiles_only
+    }
+
+    /// Tiles mode: the gating half of `run` (no store, no pieces): once a second, a host set that changes what the
+    /// built area depends on near the skater (`host_sig_tiles`) asks a rebuild, at most every `rebuild_gap` except
+    /// still movers (asked at once, as in live mode).
+    fn run_tiles(self: Arc<Self>) {
+        let mut host_checked = ((u32::MAX, u32::MAX), [f32::NAN; 2]);
+        let mut asked = u64::MAX;
+        let (gap, mut last_ask, mut waited) = (rebuild_gap(), None, 0u32);
+        (self.log)(&format!(
+            "static bounds: tiles only (live_static_bounds=tiles): areas are built from the host set; host changes rebuild within {HOST_NEAR:.0} m (tiles {TILE_NEAR:.0} m) of the skater, at most every {:.1} s",
+            gap.as_secs_f32()
+        ));
+        loop {
+            std::thread::sleep(ON_EVERY);
+            let (target, host, built, disabled, builds) = {
+                let s = self.state.lock().unwrap();
+                (s.target, s.host.clone(), s.built.clone(), s.disabled, s.builds)
+            };
+            if disabled {
+                return;
+            }
+            let (Some(t), Some(b), Some(h)) = (target, built, host) else { continue };
+            // an asked build that never got recorded (it failed): ask again after 10 s (2026-12-13 review)
+            if asked == builds && last_ask.is_some_and(|a: Instant| a.elapsed() < Duration::from_secs(10)) {
+                continue;
+            }
+            let key = (h.generation, b.host.generation);
+            if key == host_checked.0 && (host_checked.1[0] - t[0]).hypot(host_checked.1[1] - t[1]) <= 4.0 {
+                continue;
+            }
+            let (sig, was) = (host_sig_tiles(&h, t), host_sig_tiles(&b.host, t));
+            if sig == was {
+                host_checked = (key, t);
+                continue;
+            }
+            let why = if sig.2 != was.2 {
+                MOVERS_CHANGED
+            } else if sig.3 != was.3 {
+                "tiles changed under the skater"
+            } else if sig.0 != was.0 {
+                "host set changed near the skater (non-tile)"
+            } else {
+                "tiles changed near the skater"
+            };
+            // no tile floor under the skater (no tile file, a bad tile, the world cache off): the host's own floor
+            // (bakes, ramps, sampler ground) is all there is, so its changes go at once (as live_static_bounds=off)
+            let tile_floor = h.cells.contains(&crate::reuse::seed_cell(t[0], t[1]));
+            let urgent = why == MOVERS_CHANGED || sig.3 != was.3 || (!tile_floor && sig.0 != was.0);
+            if !ask_now(last_ask.map(|a: Instant| a.elapsed()), gap, urgent) {
+                waited += 1;
+                continue;
+            }
+            asked = builds;
+            last_ask = Some(Instant::now());
+            host_checked = (key, t);
+            (self.log)(&format!("static bounds (tiles): rebuild asked: {why} ({waited} checks waited for the {:.1} s gap)", gap.as_secs_f32()));
+            waited = 0;
+            self.rebuild.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     pub fn set_target(&self, t: [f32; 2]) {
@@ -1042,6 +1186,30 @@ impl On {
 /// A piece that reached `t +- NEAR` and vanished (unloaded, or its slot holds a new root): the store is churning.
 pub fn vanished(prev: &[Piece], now: &[Piece], t: [f32; 2]) -> bool {
     prev.iter().filter(|p| p.reaches(t, NEAR)).any(|p| !now.iter().any(|q| (q.slot, q.root) == (p.slot, p.root)))
+}
+
+/// A tile floor matches a live floor level within this (m): the same surface in both sets.
+const MERGE_DZ: f32 = 0.5;
+/// Floor levels kept per lattice point (more distinct levels over one point are not recorded).
+const LEVELS: usize = 6;
+
+/// Per lattice point (of `coverage`), the distinct z levels of the floor triangles over it, NaN-padded (a level within
+/// 5 cm of a recorded one is the same).
+fn floor_levels(tris: impl Iterator<Item = Tri3>, c: [f32; 2], half: f32) -> Vec<[f32; LEVELS]> {
+    let n = (2.0 * half / GRID) as usize;
+    let mut lv = vec![[f32::NAN; LEVELS]; n * n];
+    for t in tris {
+        floor_points(&t, c, half, |k, z| {
+            let p = &mut lv[k];
+            if p.iter().any(|l| (l - z).abs() <= 0.05) {
+                return;
+            }
+            if let Some(slot) = p.iter_mut().find(|l| l.is_nan()) {
+                *slot = z;
+            }
+        });
+    }
+    lv
 }
 
 /// Floor coverage of a triangle set on a GRID-metre lattice over the square: per point, the top z of the upward
@@ -1231,7 +1399,7 @@ mod tests {
     fn host(tiles: &[Tri3], other: &[Tri3]) -> crate::world::HostWorld {
         let tris: Vec<svwc::Tri> = tiles.iter().chain(other).map(|&v| svwc::Tri { v, material: 0 }).collect();
         let tile = (0..tris.len()).map(|i| i < tiles.len()).collect();
-        crate::world::HostWorld { center: Default::default(), generation: 1, tris, tile, mover: Vec::new() }
+        crate::world::HostWorld { center: Default::default(), generation: 1, tris, tile, mover: Vec::new(), clipped: Vec::new(), cells: Vec::new() }
     }
 
     #[test]
@@ -1263,6 +1431,40 @@ mod tests {
     }
 
     #[test]
+    fn tiles_signature_gates_by_distance() {
+        // 2026-12-13 live_static_bounds=tiles: the tile parts are the tile cells near the skater (TILE_NEAR, urgent
+        // within TILE_URGENT); rails / cut tile pieces count within HOST_NEAR
+        let with_cells = |mut h: crate::world::HostWorld, cells: &[(i32, i32)]| {
+            h.cells = cells.to_vec();
+            h
+        };
+        let base = || host(&quad(0.0, 0.0, 8.0, 8.0, 1.0), &quad(100.0, 0.0, 108.0, 8.0, 2.0));
+        let a = with_cells(base(), &[(0, 0)]);
+        let next = with_cells(base(), &[(0, 0), (1, 0)]); // cell (1, 0) (x 64..128) arrives
+        assert_ne!(host_sig_tiles(&a, [40.0, 4.0]), host_sig_tiles(&next, [40.0, 4.0])); // 24 m from it: within TILE_NEAR
+        assert_eq!(host_sig_tiles(&a, [40.0, 4.0]).3, host_sig_tiles(&next, [40.0, 4.0]).3); // not urgent yet
+        assert_ne!(host_sig_tiles(&a, [50.0, 4.0]).3, host_sig_tiles(&next, [50.0, 4.0]).3); // 14 m: urgent
+        assert_eq!(host_sig_tiles(&a, [-30.0, 4.0]), host_sig_tiles(&next, [-30.0, 4.0])); // 94 m: the recentre takes it
+        // a tile triangle's content never counts (loaded tiles do not change); a rail does, within HOST_NEAR
+        let moved_tile = with_cells(host(&quad(0.0, 0.0, 8.0, 8.0, 1.5), &quad(100.0, 0.0, 108.0, 8.0, 2.0)), &[(0, 0)]);
+        assert_eq!(host_sig_tiles(&a, [4.0, 4.0]), host_sig_tiles(&moved_tile, [4.0, 4.0]));
+        let moved_rail = with_cells(host(&quad(0.0, 0.0, 8.0, 8.0, 1.0), &quad(100.0, 0.0, 108.0, 8.0, 2.5)), &[(0, 0)]);
+        assert_ne!(host_sig_tiles(&a, [90.0, 4.0]), host_sig_tiles(&moved_rail, [90.0, 4.0]));
+        assert_eq!(host_sig_tiles(&a, [70.0, 4.0]), host_sig_tiles(&moved_rail, [70.0, 4.0])); // 30 m: past HOST_NEAR
+        // cut tile pieces count like rails (HOST_NEAR), never as urgent tile floor
+        let (mut was_cut, mut cut) = (a.clone(), moved_tile.clone());
+        was_cut.clipped = vec![true, true, false, false];
+        cut.clipped = vec![true, true, false, false];
+        assert_eq!(host_sig_tiles(&was_cut, [35.0, 4.0]), host_sig_tiles(&cut, [35.0, 4.0]));
+        assert_ne!(host_sig_tiles(&was_cut, [4.0, 4.0]), host_sig_tiles(&cut, [4.0, 4.0]));
+        assert_eq!(host_sig_tiles(&was_cut, [4.0, 4.0]).3, host_sig_tiles(&cut, [4.0, 4.0]).3);
+        let mut reordered = a.clone();
+        reordered.tris.reverse();
+        reordered.tile.reverse();
+        assert_eq!(host_sig_tiles(&a, [4.0, 4.0]), host_sig_tiles(&reordered, [4.0, 4.0]));
+    }
+
+    #[test]
     fn host_signature_ignores_tiles_outside_fallback_cells() {
         let a = host(&quad(0.0, 0.0, 8.0, 8.0, 1.0), &quad(100.0, 0.0, 108.0, 8.0, 2.0));
         let moved_tile = host(&quad(0.0, 0.0, 8.0, 8.0, 1.5), &quad(100.0, 0.0, 108.0, 8.0, 2.0));
@@ -1279,6 +1481,13 @@ mod tests {
         let no_rail = host(&quad(0.0, 0.0, 8.0, 8.0, 1.0), &[]);
         assert_eq!(host_sig(&a, &[], at_tile), host_sig(&no_rail, &[], at_tile));
         assert_ne!(host_sig(&a, &[], at_rail), host_sig(&no_rail, &[], at_rail));
+        // 2026-12-12: a tile piece the plugin's rail clearance cut (material bit 29) changes with the rails: in a fallback
+        // cell it counts only within HOST_NEAR like them (run3: 25 "tiles changed where live has no floor" asks)
+        let (mut was_cut, mut cut) = (a.clone(), moved_tile.clone());
+        was_cut.clipped = vec![true, true, false, false];
+        cut.clipped = vec![true, true, false, false];
+        assert_eq!(host_sig(&was_cut, &[(0, 0)], [60.0, 4.0]), host_sig(&cut, &[(0, 0)], [60.0, 4.0]));
+        assert_ne!(host_sig(&was_cut, &[(0, 0)], at_tile), host_sig(&cut, &[(0, 0)], at_tile));
         let mut reordered = a.clone();
         reordered.tris.reverse();
         reordered.tile.reverse();
@@ -1319,6 +1528,57 @@ mod tests {
         let far = [p(1, 0x1000, 0.0), p(2, 0x2000, 40.0)];
         assert!(changed_near(&built, &far, [5.0, 5.0], NEAR) && !changed_near(&built, &far, [5.0, 5.0], URGENT));
         assert!(changed_near(&built, &[p(1, 0x9000, 0.0)], [5.0, 5.0], URGENT));
+    }
+
+    #[test]
+    fn merge_keeps_tile_floor_under_a_ceiling_where_live_floor_is_missing() {
+        // 2026-12-12 (run3, ss_24 park under an overpass): a live ceiling at 8 m and a roof at 10 m over the whole cell
+        // counted as floor, so the tile floor at 1 m was dropped over a hole in the live floor (fell through there).
+        let mut live: Vec<Tri3> = [quad(0.0, 0.0, 32.0, 64.0, 1.0), quad(40.0, 0.0, 64.0, 64.0, 1.0)].concat();
+        let ceiling: Vec<Tri3> = quad(0.0, 0.0, 64.0, 64.0, 8.0).iter().map(|t| [t[0], t[2], t[1]]).collect(); // faces down
+        live.extend(ceiling);
+        live.extend(quad(0.0, 0.0, 64.0, 64.0, 10.0)); // roof, faces up
+        let mut tiles = Vec::new();
+        for i in 0..8 {
+            for j in 0..8 {
+                tiles.extend(quad(i as f32 * 8.0, j as f32 * 8.0, i as f32 * 8.0 + 8.0, j as f32 * 8.0 + 8.0, 1.0));
+            }
+        }
+        let h = host(&tiles, &[]);
+        let (_, m) = merge(&live, &[], &h, [32.0, 32.0], 48.0);
+        assert_eq!(m.tiles_kept, 16, "{m:?}"); // the 8 quads over x 32..40, as without the ceiling
+        // a tile floor 3 m under the live floor (a lower level the live store lacks) stays too
+        let low: Vec<Tri3> = quad(8.0, 8.0, 16.0, 16.0, -2.0).to_vec();
+        let h = host(&low, &[]);
+        let (_, m) = merge(&live, &[], &h, [32.0, 32.0], 48.0);
+        assert_eq!(m.tiles_kept, 2, "{m:?}");
+        // the same floor in both (within MERGE_DZ): the tile goes
+        let same: Vec<Tri3> = quad(8.0, 8.0, 16.0, 16.0, 1.2).to_vec();
+        let h = host(&same, &[]);
+        let (_, m) = merge(&live, &[], &h, [32.0, 32.0], 48.0);
+        assert_eq!((m.tiles_kept, m.tiles_dropped), (0, 2), "{m:?}");
+    }
+
+    #[test]
+    fn merge_drops_small_tile_copies_on_a_slope() {
+        // 2026-12-12 audit (run4 bowl): a tile triangle smaller than the 2 m lattice, on a 40 degree bank the live store
+        // has too, was kept: its centroid height was compared with the live floor at the nearest lattice point, up to
+        // 1.4 m away (up to 1.2 m lower or higher on that slope), so surfaces doubled up on banks and bowl walls.
+        let z = |x: f32| x * 40f32.to_radians().tan();
+        let bank = |x0: f32, y0: f32, x1: f32, y1: f32| -> [Tri3; 2] {
+            [[[x0, y0, z(x0)], [x1, y0, z(x1)], [x1, y1, z(x1)]], [[x0, y0, z(x0)], [x1, y1, z(x1)], [x0, y1, z(x0)]]]
+        };
+        let live: Vec<Tri3> = bank(0.0, 0.0, 64.0, 64.0).to_vec();
+        // small tile pieces of the same bank, away from lattice points (cells 2 m, points at odd metres)
+        let mut tiles = Vec::new();
+        for i in 0..10 {
+            // centred on even x / y: halfway between lattice points (odd metres), the farthest a centroid gets
+            let x = 10.0 + i as f32 * 2.0 - 0.4;
+            tiles.extend(bank(x, 19.6, x + 0.8, 20.4));
+        }
+        let h = host(&tiles, &[]);
+        let (_, m) = merge(&live, &[], &h, [32.0, 32.0], 48.0);
+        assert_eq!((m.tiles_kept, m.tiles_dropped), (0, 20), "{m:?}");
     }
 
     #[test]
