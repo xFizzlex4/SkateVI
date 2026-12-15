@@ -1,6 +1,4 @@
-// Modified by xdyujx for GTA VI (vise-skate), 2026-12-14: Templates::geometry (task 8); 2026-12-13: new file, contact exchange with a GTA prop while GTA lags;
-// 2026-12-13: ground support tests (task 5); 2026-12-14: a rider placed inside a resting prop reports no push, a parked car rocking back never strikes (GTA VI port;
-// Apache-2.0, see NOTICE).
+// Written by worthlessnorms for GTA VI (vise-skate): contact exchange with a GTA prop while GTA lags (Apache-2.0, see NOTICE).
 //! A struck prop is carried forward in the solve until GTA's own state takes the push over, so the stale pose GTA
 //! keeps reporting for a few ticks is not pushed again. Offline with the real Skate engine; ignored, they need the
 //! converted Skate data (SKATEV_DATA_ROOT):

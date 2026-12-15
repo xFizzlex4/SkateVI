@@ -1,9 +1,6 @@
 // Modified by xdyujx for GTA VI (vise-skate), 2026-12-09: sv_set_host_world (host-world triangles, ABI stays 8), sv_add_velocity (velocity boost), sv_get_collision_shapes (debug view) and sv_set_world_collision (diagnostics). Apache-2.0, LICENSE / NOTICE.
 // Modified by xdyujx for GTA VI (vise-skate), 2026-12-11: SvNotePropEntityFn (optional export sv_note_prop_entity, live prop shapes); SvNotePropInstanceFn (sv_note_prop_instance, damaged fragments); SvStats / SvGetStatsFn (sv_get_stats, live stats); SvPropShapeVerdictFn (sv_prop_shape_verdict, bridge-static); SvInstalledHostGenerationFn (sv_installed_host_generation) and host material bit 30 (bridge-static handover).
-// Modified by xdyujx for GTA VI (vise-skate), 2026-12-14: SvGetStaticCopyFn (optional export sv_get_static_copy, bridge-static from the runtime's installed prop model); SV_BODY_DRIVEN.
-// Modified by xdyujx for GTA VI (vise-skate), 2026-12-14: ABI 10: SvCreateInfo.prop_cache_dir_utf8 (prop model caches); SvPropShapeVerdictFn removed; dynamic bodies' shapes come from the prop caches, not a template folder.
-// Modified by xdyujx for GTA VI (vise-skate), 2026-12-14: SvPropTrianglesFn (optional export sv_prop_triangles: the prop caches' triangle count of a model, for the plugin's budgets).
-// Modified by xdyujx for GTA VI (vise-skate), 2026-12-14: ABI 11: SvCreateInfo.game_dir_utf8 (the game folder the prop bake reads).
+// Modified by worthlessnorms for GTA VI (vise-skate): prop model caches and the game folder for the prop bake (ABI 11), sv_get_static_copy, sv_prop_triangles, SV_BODY_DRIVEN; SvPropShapeVerdictFn removed.
 #pragma once
 #include <cstdint>
 #include <cstddef>

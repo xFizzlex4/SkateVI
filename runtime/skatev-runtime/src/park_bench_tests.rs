@@ -1,5 +1,4 @@
-// Modified by xdyujx for GTA VI (vise-skate), 2026-12-14: moving triangles carry the runtime's edge data (task 8); 2026-12-13: new file, step and rebuild cost at a dense skatepark (GTA VI
-// port; Apache-2.0, see NOTICE).
+// Written by worthlessnorms for GTA VI (vise-skate): step and rebuild cost at a dense skatepark (Apache-2.0, see NOTICE).
 //! The skatepark around GTA (-914, 169) ran the step at 18-28 ms (450k-510k area triangles, ~5k rails)
 //! against ~8 ms elsewhere, and its area rebuild took ~14 s. Built here from the world-cache tiles: the area build's
 //! stages, Skate's collision build, then riders pushed through the park from several spawn points, timed per tick.

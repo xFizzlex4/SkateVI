@@ -1,5 +1,4 @@
-// Modified by xdyujx for GTA VI (vise-skate), 2026-12-14: new file, the prop translation's edge data against the static
-// map's (GTA VI port; Apache-2.0, see NOTICE).
+// Written by worthlessnorms for GTA VI (vise-skate): prop edge data vs the static map's (Apache-2.0, see NOTICE).
 //! `svwc::prop_model` ports the static map's edge convention (svwc must build
 //! without the engine), so a prop's mesh gets the same edge cosines and triangle flags as the same triangles in the
 //! static map. The static side runs Skate's own build (`skate_host::bridge::imported_edge_data`) on the triangles in

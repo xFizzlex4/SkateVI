@@ -1,4 +1,4 @@
-// Written by xdyujx for GTA VI (vise-skate), 2026-12-14 (task 10b fix round 2): prop-bake's exit codes (Apache-2.0, see NOTICE).
+// Written by worthlessnorms for GTA VI (vise-skate): prop-bake's exit codes (Apache-2.0, see NOTICE).
 //! The runtime remembers a failed bake only when the generator exits with `BAKE_INPUT_ERROR_EXIT` (its inputs or
 //! data are wrong: the same inputs fail again). These run the built generator.
 

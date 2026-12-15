@@ -1,4 +1,4 @@
-// Written by xdyujx for GTA VI (vise-skate), 2026-12-14 (task 10b fix round 2): the input-error exit code (Apache-2.0, see NOTICE).
+// Written by worthlessnorms for GTA VI (vise-skate): the input-error exit code (Apache-2.0, see NOTICE).
 //! The exit code: `svwc::prop_cache::BAKE_INPUT_ERROR_EXIT` when the error is one of the inputs or data (a bad argument,
 //! no game in the folder, a wrong game build, a missing or malformed names list or placement index), which the same
 //! inputs repeat, so the runtime does not run its bake again until they change; 1 for everything else (a transient

@@ -1,10 +1,4 @@
-// Written by xdyujx for GTA VI (vise-skate), 2026-12-14: the prop model caches (bake + runtime cache) and their IO thread (Apache-2.0, see NOTICE).
-// Modified by xdyujx for GTA VI (vise-skate), 2026-12-14 (task 10): RUNTIME_GENERATOR 2 (live reads carry their materials).
-// Modified by xdyujx for GTA VI (vise-skate), 2026-12-14 (task 10 fix round): RUNTIME_GENERATOR is svwc::zbn::PROP_TRANSLATION; read_cache takes the file's bytes.
-// Modified by xdyujx for GTA VI (vise-skate), 2026-12-14 (task 10a): the bake is read lazily (index at start, a model per fetch), checked against the format and translation, and its triangle counts published (ShapeCounts).
-// Modified by xdyujx for GTA VI (vise-skate), 2026-12-14 (task 10b fix round): the bake job's lines and its end wake the IO thread (its end polls at once); a new bake that does not load is tried again at the next poll, logged once per file state; the IO thread ends on Cmd::Close.
-// Modified by xdyujx for GTA VI (vise-skate), 2026-12-14 (task 10b): a new bake on disk is noticed (BAKE_POLL) and swapped in; the runtime's own bake job (prop_bake_job) is started here; an IO error is retried, only a bad record is a miss; a dead IO thread drops the bake.
-// Modified by xdyujx for GTA VI (vise-skate), 2026-12-14 (task 11 follow-up): the IO thread writes its lines (and the bake job's) to the runtime log as they happen (no Event::Log: the worker drains the store only while skating).
+// Written by worthlessnorms for GTA VI (vise-skate): the prop model caches (bake and runtime cache) and their IO thread (Apache-2.0, see NOTICE).
 //! The prop model caches `dynamic::Templates` looks models up in (spec 2026-12-13 prop physics revamp, decisions 14 to
 //! 16), in `plugins/skate/cache/`:
 //!

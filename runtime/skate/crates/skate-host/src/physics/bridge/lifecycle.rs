@@ -1,4 +1,4 @@
-// Modified by xdyujx for GTA VI (vise-skate), 2026-12-14: activate_offboard ends the rider's host contacts. Apache-2.0, see runtime/NOTICE.
+// Modified by worthlessnorms for GTA VI (vise-skate): activate_offboard ends the rider's host contacts. Apache-2.0, see runtime/NOTICE.
 //! SkateV lifecycle entry points (overlay patch 0007). Entry points only:
 //! nothing here changes how Skate simulates once it runs.
 //!

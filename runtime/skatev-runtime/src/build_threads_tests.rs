@@ -1,5 +1,4 @@
-// Modified by xdyujx for GTA VI (vise-skate), 2026-12-13: new file, threaded area build vs sequential (GTA VI port;
-// Apache-2.0, see NOTICE).
+// Written by worthlessnorms for GTA VI (vise-skate): threaded area build vs sequential (Apache-2.0, see NOTICE).
 //! The area build runs its rail finder, curb bevels and ply filters side by side and splits their
 //! per-item loops over helper threads. The output must be the build run in sequence on one thread, bit for bit:
 //! a synthetic park (here) and the real skatepark from the tiles (ignored, SKATEV_TILES).

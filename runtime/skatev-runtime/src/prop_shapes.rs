@@ -1,9 +1,5 @@
 // Written by xdyujx for GTA VI (vise-skate), 2026-12-11: GTA VI 1.0.2.1 prop / mover collision shapes read from memory (Apache-2.0, see NOTICE).
-// Modified by xdyujx for GTA VI (vise-skate), 2026-12-14: the shape is a `PropModel` (primitives kept, mesh with edge data); no read mode, no file comparison.
-// Modified by xdyujx for GTA VI (vise-skate), 2026-12-14 (task 8): a shape needs a usable (non-degenerate) triangle or primitive; the triangle count is of usable triangles.
-// Modified by xdyujx for GTA VI (vise-skate), 2026-12-14 (task 7 fixes): the game thread keeps the raw decode; the worker builds the `PropModel` (`Shape::model`); the triangle count is analytic.
-// Modified by xdyujx for GTA VI (vise-skate), 2026-12-14 (task 10): the decode is `svwc::zbn::decode_prop_checked` (the Setup bake's too) and every part keeps its GTA material.
-// Modified by xdyujx for GTA VI (vise-skate), 2026-12-14 (task 11 follow-up): `Shape::source` names the live composite's child slots in the runtime log.
+// Modified by worthlessnorms for GTA VI (vise-skate): shapes are PropModels decoded by svwc::zbn, with their primitives and GTA materials.
 //! Collision shapes of placed props and movers read from GTA VI's memory: the live read the runtime uses for a model
 //! the bake and the runtime cache do not have (`dynamic::Templates`; research:
 //! code/brain/world/skate/notes/2026-12-11-live-prop-shapes.md, all [live] 2026-12-11):

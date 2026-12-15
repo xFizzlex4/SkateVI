@@ -1,7 +1,4 @@
-// Written by xdyujx for GTA VI (vise-skate), 2026-12-14 (task 10b): the prop bake run in the background at game start (Apache-2.0, see NOTICE).
-// Modified by xdyujx for GTA VI (vise-skate), 2026-12-14 (task 10b fix round): the game folder comes from the host (vise-skate.ini game_dir), never from the running exe; the generator runs in a kill-on-close job, in background mode on half the cores; the lock is taken atomically and released only by its owner; an unopenable bake skips the launch; a failure is not retried with the same inputs.
-// Modified by xdyujx for GTA VI (vise-skate), 2026-12-14 (task 10b fix round 2): only a failure the generator marks as an input error (BAKE_INPUT_ERROR_EXIT) is remembered, and the memo also keys on the game exe; the lock is moved into place (MoveFileExW, no hard link: FAT/exFAT); a job object that cannot be made is logged.
-// Modified by xdyujx for GTA VI (vise-skate), 2026-12-14 (task 11 follow-up): tests read the bake job's lines from the runtime log, not the worker's messages.
+// Written by worthlessnorms for GTA VI (vise-skate): the prop bake run in the background at game start (Apache-2.0, see NOTICE).
 //! The prop bake run by the runtime (spec 2026-12-13 prop physics revamp, decision 16): when `cache\props.svpm` is
 //! missing, or of another format or translation than this runtime reads, the runtime starts Setup's generator,
 //! installed in `plugins\skate\bake\` (`vise-skate-gen.exe` and the vicerpf names list `names.txt`), as

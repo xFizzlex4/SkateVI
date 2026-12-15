@@ -1,4 +1,4 @@
-// Modified by xdyujx for GTA VI (vise-skate), 2026-12-14: released_material() (host prop proxies rest on the static world with it). Apache-2.0, see runtime/NOTICE.
+// Modified by worthlessnorms for GTA VI (vise-skate): released_material() for host prop proxies. Apache-2.0, see runtime/NOTICE.
 //! Live bindings for TU3 SkateboardController, 82DB6150 and 82D76D20.
 use super::super::board_possession::{Effects, Materials, VolumeFlags, settings, vector};
 use super::native;

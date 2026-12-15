@@ -1,12 +1,5 @@
 // Modified by xdyujx for GTA VI (vise-skate), 2026-12-11: live prop shapes (memory vs file template per model, on mode installs the memory shape); the verdict kept for the host (sv_prop_shape_verdict).
-// Modified by xdyujx for GTA VI (vise-skate), 2026-12-14: models are `PropModel`s from the bake, the runtime cache or a live read (prop_store.rs); the `.prop-models` folder, the file-vs-memory comparison and its verdict are gone.
-// Modified by xdyujx for GTA VI (vise-skate), 2026-12-14 (task 8): a model's primitives go to Skate as volumes, its mesh with its edge data (mirrored entities permute it); proxies take the model's centre of mass and principal inertia; static copies of still movers (bridge-static) from the installed model.
-// Modified by xdyujx for GTA VI (vise-skate), 2026-12-14 (task 8 fix round): a rigid placement's inertia frame is its rotation times the model's principal axes (no per-tick decomposition); the proxy carries the entity's own frame for its support box; one geometry install per job; static copies posed outside the sources lock.
-// Modified by xdyujx for GTA VI (vise-skate), 2026-12-14 (task 10 fix round): a live read of a baked model is compared with the bake once and a difference logged.
-// Modified by xdyujx for GTA VI (vise-skate), 2026-12-14 (task 10a): baked models are fetched from the IO thread (the body is its box until one arrives; a bad record is a miss); a live read is compared with the bake when the bake's model arrives, also one read before the bake loaded; GTA's physics level is no longer a shape source (live::Level::model_at is gone).
-// Modified by xdyujx for GTA VI (vise-skate), 2026-12-14 (task 10b fix round): a failed read with a live read waiting installs the live read.
-// Modified by xdyujx for GTA VI (vise-skate), 2026-12-14 (task 10b): a new bake from disk is swapped in (installed models stay until theirs arrive); a failed read is asked again, a bad record is a miss; a dead IO thread's fetches are dropped (live reads waiting for them are installed).
-// Modified by xdyujx for GTA VI (vise-skate), 2026-12-14 (task 11 follow-up): the prop cache's thread logs to the runtime log; the bake comparison names the first differing field (`first_difference`).
+// Modified by worthlessnorms for GTA VI (vise-skate): prop models from the bake, the runtime cache or a live read, with their mass and inertia; static copies of still movers.
 //! Moving GTA entities (vehicles, peds, props) as Skate dynamic geometry.
 //! The host supplies entity transforms and explicit box fallbacks each frame.
 //! Each model's shape is a `svwc::prop_model::PropModel`, looked up by model hash in Setup's bake, then the runtime

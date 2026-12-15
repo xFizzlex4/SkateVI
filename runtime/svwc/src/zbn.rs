@@ -1,5 +1,4 @@
-// Written by xdyujx for GTA VI (vise-skate), 2026-12-14 (task 10): the GTA VI bound decode moved here from skatev-runtime's static_bounds.rs (Apache-2.0, see NOTICE), so the Setup bake and the runtime's live read run the same code; the prop rule set reads materials.
-// Modified by xdyujx for GTA VI (vise-skate): PROP_TRANSLATION (both caches' generator_version) and its pinned golden output; a file with no composite falls back to its largest decodable geometry bound; a prop keeps only the children people collide with, and one with none of them is an empty shape (no collision).
+// Written by worthlessnorms for GTA VI (vise-skate): the GTA VI bound decode shared by the Setup bake and the runtime; PROP_TRANSLATION; a prop keeps only the children people collide with (Apache-2.0, see NOTICE).
 //! GTA VI 1.0.2.1 bound trees (`.zbn` resources, the bounds in `.zft` / `.zdr` and the live ones in GTA's memory)
 //! decoded through [`Mem`]: live = `ReadProcessMemory` on the game process (the runtime's `static_bounds::Live`), a
 //! file = its decoded virtual block ([`FileMem`], mapped at [`BASE`]).

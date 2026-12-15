@@ -1,4 +1,4 @@
-// Modified by xdyujx for GTA VI (vise-skate), 2026-12-14: exchange_bound and begins_placed checks; approach at the contact point, overlap deeper than its closing, the body's own weight, ContactEpisodes; the two-body bound, the body's ground, host-driven impacts as hits, one collision across a contact's solves, a pushed body's echo, a second hit after parting. Apache-2.0, see runtime/NOTICE.
+// Modified by worthlessnorms for GTA VI (vise-skate): tests for exchange_bound, ContactEpisodes and PushEcho. Apache-2.0, see runtime/NOTICE.
 use super::*;
 use crate::physics::{
     contact::RetailContactInput,

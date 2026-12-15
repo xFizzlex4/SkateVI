@@ -1,4 +1,5 @@
-// Modified by xdyujx for GTA VI (vise-skate), 2026-12-09: world-collision diagnostic switches (bridge::WORLD_COLLISION); 2026-12-10: body vs moving host bodies only (bit 2); 2026-12-13: struck host bodies' triangles shifted with their carry-over; proxies' velocities noted before the solve; 2026-12-13: props the rider touches rest on the static world in the solve (ground support); 2026-12-14: rider velocities for the support gate, the board manager's released material; 2026-12-14: gravity and the solve's number to host_bodies::collect, the rider's approach at his contacts (note_approach). Apache-2.0, see runtime/NOTICE.
+// Modified by xdyujx for GTA VI (vise-skate), 2026-12-09: world-collision diagnostic switches (bridge::WORLD_COLLISION); 2026-12-10: body vs moving host bodies only (bit 2). Apache-2.0, see runtime/NOTICE.
+// Modified by worthlessnorms for GTA VI (vise-skate): struck host bodies move with their carry-over; touched props rest on the static world; the rider's approach goes to host_bodies. Apache-2.0, see runtime/NOTICE.
 //! One physical solve for the board, skater and original animation targets.
 //! The caller publishes forces and drive targets before entering this phase.
 mod assembly_contacts;

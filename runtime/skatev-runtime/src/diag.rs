@@ -1,4 +1,4 @@
-// Modified by xdyujx for GTA VI (vise-skate), 2026-12-14 (task 8): dumps take the moving geometry (mesh with edge data, volumes as their probe triangles); stops and bails beside a prop or car have their own dumps (searched only for them).
+// Modified by worthlessnorms for GTA VI (vise-skate): dumps include moving geometry; stops and bails beside a prop or car get their own dumps.
 //! Grind / bail diagnostics: what the installed collision holds where a grind starts or ends, or where the
 //! skater bails. Written to the log on those events only (a few per minute), from a snapshot of each installed area.
 use bevy_math::Vec3;

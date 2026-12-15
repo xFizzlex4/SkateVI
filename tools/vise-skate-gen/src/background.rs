@@ -1,4 +1,4 @@
-// Written by xdyujx for GTA VI (vise-skate), 2026-12-14 (task 10b fix round): --background (Apache-2.0, see NOTICE).
+// Written by worthlessnorms for GTA VI (vise-skate): --background (Apache-2.0, see NOTICE).
 //! `--background`: every thread of the generator (the main thread and the rayon pool's) runs in Windows background
 //! mode (`THREAD_MODE_BACKGROUND_BEGIN`: low CPU and IO priority; it does not lower the pages' priority), as the
 //! runtime starts `prop-bake` while the game loads (prop_bake_job.rs).

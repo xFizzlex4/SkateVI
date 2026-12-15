@@ -1,8 +1,4 @@
-// Modified by xdyujx for GTA VI (vise-skate), 2026-12-13: new file, board deck vs flat imported ground (GTA VI port;
-// Apache-2.0, see NOTICE).
-// Modified by xdyujx for GTA VI (vise-skate), 2026-12-14 (task 8 fix round): a moving plate in an opening of the static floor (flush_plate_join_has_no_lateral_contacts).
-// Modified by xdyujx for GTA VI (vise-skate), 2026-12-14: moving triangles carry their edge data (DynTri); a flat
-// moving mesh plate on flat ground (task 8).
+// Written by worthlessnorms for GTA VI (vise-skate): board deck vs flat ground and moving plates (Apache-2.0, see NOTICE).
 //! Sudden stops on flat ground with the deck on the world (WORLD_COLLISION 6, deck_coll_skating=1), offline
 //! with the real Skate engine on the diag OBJs the stops wrote. Ignored: they need the converted Skate data
 //! (SKATEV_DATA_ROOT):

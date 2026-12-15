@@ -1,6 +1,5 @@
 // Modified by xdyujx for GTA VI (vise-skate), 2026-12-11: read_mem shared with static_bounds.rs (Apache-2.0, see NOTICE).
-// Modified by xdyujx for GTA VI (vise-skate), 2026-12-14: model_at gives a PropModel, decoded by svwc::zbn (the bake's and the entity read's decoder).
-// Modified by xdyujx for GTA VI (vise-skate), 2026-12-14 (task 10a): model_at is gone (GTA V Legacy layout, unreachable on GTA VI: no host calls sv_set_physics_level); objects are read through the entity (prop_shapes).
+// Modified by worthlessnorms for GTA VI (vise-skate): model_at removed; objects are read through the entity (prop_shapes).
 //! Adapted for Legacy from Sol4ra's LS-Skate-LiveCollision (GTA V Enhanced),
 //! shared with SK8V by its author.
 //!

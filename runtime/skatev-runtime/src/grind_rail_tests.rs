@@ -1,5 +1,4 @@
-// Modified by xdyujx for GTA VI (vise-skate), 2026-12-13: new file, grinds on a narrow sloped handrail (GTA VI port;
-// Apache-2.0, see NOTICE).
+// Written by worthlessnorms for GTA VI (vise-skate): grinds on a narrow sloped handrail (Apache-2.0, see NOTICE).
 //! Grinds on a sloped stair handrail (GTA -2153.75,-5499.60 .. -2147.65,-5484.71), offline with the
 //! real Skate engine. Ignored: they need the converted Skate data (SKATEV_DATA_ROOT); the exploration tools also the
 //! world-cache tiles (SKATEV_TILES) or a diag OBJ (GOBJ):

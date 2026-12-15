@@ -1,7 +1,6 @@
 // Written by xdyujx for GTA VI (vise-skate), 2026-12-11: GTA VI 1.0.2.1 StaticBounds store reader + shadow comparison (Apache-2.0, see NOTICE).
 // Modified by xdyujx for GTA VI (vise-skate), 2026-12-11: decode_bound with the prop rule set (every child, type 13 = 8-corner box) for prop_shapes.rs.
-// Modified by xdyujx for GTA VI (vise-skate), 2026-12-14: decode_prop (a prop's primitives kept as Skate primitives, not tessellated; the static map's decode unchanged).
-// Modified by xdyujx for GTA VI (vise-skate), 2026-12-14 (task 10): the bound decode moved to `svwc::zbn` (shared with the Setup bake); the prop decode gives every part its material.
+// Modified by worthlessnorms for GTA VI (vise-skate): the bound decode moved to svwc::zbn; props keep their primitives.
 // Modified by xdyujx for GTA VI (vise-skate), 2026-12-11: host_sig mover bucket (still movers rebuild at once, not distance-gated; bridge-static).
 //! The static map collision GTA VI has streamed in, read from its own
 //! "StaticBounds" streaming module (`.zbn` resources; research:

@@ -1,5 +1,4 @@
-// Modified by xdyujx for GTA VI (vise-skate), 2026-12-14: moving triangles carry the runtime's edge data (task 8); 2026-12-13: new file, physics step cost vs host bodies (GTA VI port;
-// Apache-2.0, see NOTICE).
+// Written by worthlessnorms for GTA VI (vise-skate): physics step cost vs host bodies (Apache-2.0, see NOTICE).
 //! What one Skate step costs with the host's dynamic world around the rider: prop / vehicle bodies with their
 //! triangles, and pedestrians with their ragdoll volumes. Needs the converted Skate data:
 //! SKATEV_DATA_ROOT=<dir>\assets cargo test --release -p skatev-runtime step_bench -- --ignored --nocapture

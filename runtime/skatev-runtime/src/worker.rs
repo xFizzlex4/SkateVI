@@ -1,10 +1,6 @@
 // Modified by xdyujx for GTA VI (vise-skate), 2026-12-09: host-world triangles and the velocity boost on the Skate worker (GTA VI port; Apache-2.0, see NOTICE).
-// Modified by xdyujx for GTA VI (vise-skate), 2026-12-14 (task 8): the dynamic geometry is mesh triangles with edge data plus contact volumes (`dynamic::Geometry`); bridge-static sources published per dynamic-bodies job.
+// Modified by worthlessnorms for GTA VI (vise-skate): moving geometry as mesh plus volumes; the prop templates start the prop bake and publish triangle counts.
 // Modified by xdyujx for GTA VI (vise-skate), 2026-12-11: host worlds handed to the live StaticBounds shadow thread; step / install counters for the live stats (stats.rs); installed host generation (bridge-static).
-// Modified by xdyujx for GTA VI (vise-skate), 2026-12-14 (task 10a): the prop templates publish their caches' triangle counts (sv_prop_triangles); GTA's physics level is no longer a prop shape source.
-// Modified by xdyujx for GTA VI (vise-skate), 2026-12-14 (task 10b fix round): the prop bake gets the game folder the host gave (SvCreateInfo::game_dir_utf8).
-// Modified by xdyujx for GTA VI (vise-skate), 2026-12-14 (task 10b): the prop templates start the runtime's own prop bake (prop_bake_job) beside the prop cache.
-// Modified by xdyujx for GTA VI (vise-skate), 2026-12-14 (task 11 follow-up): the prop templates get the runtime log (the prop cache's lines arrive while the game loads).
 //! The Skate session thread. Mirrors the pinned mashup's `iw4l-skate` worker
 //! (crates/render_anim/src/skate.rs): one retained session, fixed-period
 //! advancement owned by Skate (`Session::period`), collision rebuilt off the

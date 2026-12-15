@@ -1,5 +1,4 @@
-// Modified by xdyujx for GTA VI (vise-skate), 2026-12-13: new file, exact separation pre-test for static and dynamic
-// contact queries (GTA VI port; Apache-2.0, see runtime/NOTICE).
+// Written by worthlessnorms for GTA VI (vise-skate): exact separation pre-test for static and dynamic contact queries. Apache-2.0, see runtime/NOTICE.
 //! SkateV (perf, dense skatepark: 6,000 narrow-phase calls per query, ~90% rejected by separation): a
 //! cheap pre-test that skips `primitive_triangle_world_contacts` for a pair it would reject anyway.
 //!

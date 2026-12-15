@@ -1,14 +1,9 @@
 // Modified by xdyujx for GTA VI (vise-skate), 2026-12-09: the sv_set_host_world, sv_add_velocity, sv_get_collision_shapes and sv_set_world_collision exports (GTA VI port; Apache-2.0, see NOTICE).
 // Modified by xdyujx for GTA VI (vise-skate), 2026-12-11: static_bounds module (GTA VI StaticBounds store reader); host material bit 31 = world-cache tile.
 // Modified by xdyujx for GTA VI (vise-skate), 2026-12-11: prop_shapes module and the sv_note_prop_entity export (prop / mover shapes from memory).
-// Modified by xdyujx for GTA VI (vise-skate), 2026-12-14 (task 8): sv_get_static_copy export (bridge-static from the runtime's installed prop model).
+// Modified by worthlessnorms for GTA VI (vise-skate): prop_store, prop_bake_job and prop_edge_tests modules; sv_get_static_copy and sv_prop_triangles exports; ABI 11; sv_prop_shape_verdict removed.
 // Modified by xdyujx for GTA VI (vise-skate), 2026-12-11: sv_prop_shape_verdict export (a still mover goes static only when its file template is the shape in use); host material bit 30 = still mover, sv_installed_host_generation export.
 // Modified by xdyujx for GTA VI (vise-skate), 2026-12-11: stats module and the sv_get_stats export (live stats for tools/debug-view).
-// Modified by xdyujx for GTA VI (vise-skate), 2026-12-14: prop_edge_tests module (the prop translation's edge data against the static map's).
-// Modified by xdyujx for GTA VI (vise-skate), 2026-12-14: prop_store module, SvCreateInfo.prop_cache_dir_utf8 (ABI 10); the sv_prop_shape_verdict export is removed.
-// Modified by xdyujx for GTA VI (vise-skate), 2026-12-14 (task 10a): sv_prop_triangles export (the prop caches' triangle count of a model, for the plugin's budgets).
-// Modified by xdyujx for GTA VI (vise-skate), 2026-12-14 (task 10b fix round): ABI 11: SvCreateInfo.game_dir_utf8 (the game folder the prop bake reads).
-// Modified by xdyujx for GTA VI (vise-skate), 2026-12-14 (task 10b): prop_bake_job module (the runtime's own prop bake).
 #![allow(clippy::missing_safety_doc)]
 // The library name is the shipped DLL name (SkateVRuntime.dll) the host loads.
 #![allow(non_snake_case)]
