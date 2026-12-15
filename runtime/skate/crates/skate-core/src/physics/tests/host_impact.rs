@@ -1,4 +1,4 @@
-// Modified by xdyujx for GTA VI (vise-skate), 2026-12-14: exchange_bound and begins_placed checks; approach at the contact point, overlap deeper than its closing, the body's own weight, ContactEpisodes; the two-body bound, the body's ground, host-driven impacts as hits. Apache-2.0, see runtime/NOTICE.
+// Modified by xdyujx for GTA VI (vise-skate), 2026-12-14: exchange_bound and begins_placed checks; approach at the contact point, overlap deeper than its closing, the body's own weight, ContactEpisodes; the two-body bound, the body's ground, host-driven impacts as hits, one collision across a contact's solves. Apache-2.0, see runtime/NOTICE.
 use super::*;
 use crate::physics::{
     contact::RetailContactInput,
@@ -371,6 +371,30 @@ fn a_gap_between_solves_or_a_reset_ends_every_contact() {
     assert!(!placed_after_the_reset);
     assert!(after_the_reset == 0.0);
     assert!(episodes.is_placed(9));
+}
+
+#[test]
+fn a_contact_gives_a_body_no_more_over_its_solves_than_the_riders_closing_explains() {
+    // Arrange: a 179 kg prop met at 2.9 m/s; his parts hang on drive targets that keep them closing on it at 2.9 m/s
+    // in the next two solves too, and each solve pushes it with 400 N s
+    let (body_kg, approach, push) = (179.0, 2.9, Vector3::new(400.0, 0.0, 0.0));
+    let rider_keeps_his_speed = exchange(10.0, body_kg);
+    let mut episodes = ContactEpisodes::default();
+
+    // Act
+    let mut delivered = Vec::new();
+    for solve in 1..=3 {
+        episodes.begin_solve(solve);
+        let allowed = episodes.allowed(9, push, Approach::closing(approach), &rider_keeps_his_speed);
+        delivered.push(allowed.min(400.0));
+        episodes.end_solve([9]);
+    }
+
+    // Assert: the three solves together get what one collision at his closing explains
+    let explained = closing_explains(RIDER_KG, body_kg, approach);
+    let total: f32 = delivered.iter().sum();
+    assert!((total - explained).abs() < 1e-2, "{delivered:?}: {total} N s against {explained}");
+    assert_eq!(delivered[0], 400.0, "the first solve is within it");
 }
 
 #[test]

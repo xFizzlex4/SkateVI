@@ -1,4 +1,4 @@
-// Modified by xdyujx for GTA VI (vise-skate), 2026-12-13: a proxy strikes by the host's own motion (`own`), not the solve's carry of it; 2026-12-14: exchange_bound, begins_placed; the approach at the contact points and an overlap deeper than it explains (Approach), the body's own weight, ContactEpisodes; the two-body reduced mass and the body's ground in exchange_bound, a host-driven impact a hit, ground_after_bound. Apache-2.0, see runtime/NOTICE.
+// Modified by xdyujx for GTA VI (vise-skate), 2026-12-13: a proxy strikes by the host's own motion (`own`), not the solve's carry of it; 2026-12-14: exchange_bound, begins_placed; the approach at the contact points and an overlap deeper than it explains (Approach), the body's own weight, ContactEpisodes; the two-body reduced mass and the body's ground in exchange_bound, a host-driven impact a hit, ground_after_bound; a hit's collision once across its solves (ContactEpisodes). Apache-2.0, see runtime/NOTICE.
 //! SkateV: impacts driven by a foreign host's moving bodies (GTA vehicles and
 //! props joining the board/skater solve as attached proxies, skate-host
 //! `host_bodies`), resolved before the shared solve as a two-body rigid
@@ -354,23 +354,41 @@ pub struct Exchange {
 /// A rider placed inside a body closes on it at no speed: the solve pushes
 /// the two apart, but that is overlap recovery, not exchanged momentum.
 pub fn exchange_bound(impulse: Vector3, approach: f32, exchange: &Exchange) -> f32 {
-    let dot = |a: Vector3, b: Vector3| a.x * b.x + a.y * b.y + a.z * b.z;
-    let magnitude = dot(impulse, impulse).sqrt();
-    if !(magnitude > 0.0) {
-        return 0.0;
+    let parts = ExchangeParts::of(impulse, closing_explains(exchange.rider_mass, exchange.body_mass, approach), exchange);
+    parts.collision + parts.per_solve
+}
+
+/// `exchange_bound` in two parts, with the collision's share given as momentum (`collision`, N s): what the rider's
+/// closing brings (`collision`, within what his assembly lost), and what every solve of a contact brings anew (his
+/// share of what the body's ground resisted, the weights).
+#[derive(Clone, Copy, Debug)]
+struct ExchangeParts {
+    collision: f32,
+    per_solve: f32,
+}
+
+impl ExchangeParts {
+    fn of(impulse: Vector3, collision: f32, exchange: &Exchange) -> Self {
+        let dot = |a: Vector3, b: Vector3| a.x * b.x + a.y * b.y + a.z * b.z;
+        let magnitude = dot(impulse, impulse).sqrt();
+        if !(magnitude > 0.0) {
+            return Self { collision: 0.0, per_solve: 0.0 };
+        }
+        let along = Vector3::new(impulse.x / magnitude, impulse.y / magnitude, impulse.z / magnitude);
+        let g = dot(exchange.gravity, exchange.gravity).sqrt();
+        let down = if g > 0.0 { dot(exchange.gravity, along) / g } else { 0.0 };
+        let rider = exchange.rider_mass;
+        let body = if exchange.body_mass.is_finite() && exchange.body_mass > 0.0 { exchange.body_mass } else { 0.0 };
+        let ground_share = if body > 0.0 { rider / (rider + body) } else { 0.0 };
+        let resisted = (-dot(exchange.ground, along)).max(0.0);
+        let lost = rider * exchange.rider_velocity_change;
+        let pushed_across_its_ground = lost.min(ground_share * resisted);
+        let collision = (lost - pushed_across_its_ground).min(collision.max(0.0));
+        let carried = if g > 0.0 { (-dot(exchange.ground, exchange.gravity) / g).max(0.0) } else { 0.0 };
+        let held_up = (body * g * exchange.dt - carried).max(0.0);
+        let weights = rider * g * exchange.dt * down.max(0.0) + held_up * (-down).max(0.0);
+        Self { collision, per_solve: pushed_across_its_ground + weights }
     }
-    let along = Vector3::new(impulse.x / magnitude, impulse.y / magnitude, impulse.z / magnitude);
-    let g = dot(exchange.gravity, exchange.gravity).sqrt();
-    let down = if g > 0.0 { dot(exchange.gravity, along) / g } else { 0.0 };
-    let rider = exchange.rider_mass;
-    let body = if exchange.body_mass.is_finite() && exchange.body_mass > 0.0 { exchange.body_mass } else { 0.0 };
-    let ground_share = if body > 0.0 { rider / (rider + body) } else { 0.0 };
-    let resisted = (-dot(exchange.ground, along)).max(0.0);
-    let brought = (rider * exchange.rider_velocity_change)
-        .min(closing_explains(rider, exchange.body_mass, approach) + ground_share * resisted);
-    let carried = if g > 0.0 { (-dot(exchange.ground, exchange.gravity) / g).max(0.0) } else { 0.0 };
-    let held_up = (body * g * exchange.dt - carried).max(0.0);
-    brought + rider * g * exchange.dt * down.max(0.0) + held_up * (-down).max(0.0)
 }
 
 /// The most momentum (N s) the rider's closing on a body explains as a
@@ -484,12 +502,26 @@ pub fn begins_placed(approach: Approach) -> bool {
 /// The rider's contacts with host bodies (by tag) across consecutive solves.
 /// One lasts while every solve has a contact between the two (a row, pushing
 /// or not); it is judged at its first push, and one that began as a placement
-/// (`begins_placed`) is credited the weights alone until it ends.
+/// (`begins_placed`) is credited the weights alone until it ends. A hit is one
+/// collision however many solves it spans: the body gets no more over them than
+/// his fastest closing in it explains (`Collision`).
 #[derive(Clone, Debug, Default)]
 pub struct ContactEpisodes {
     placed: std::collections::HashSet<u32>,
-    hit: std::collections::HashSet<u32>,
+    hit: std::collections::HashMap<u32, Collision>,
     last_solve: Option<u64>,
+}
+
+/// One hit's collision across its solves (N s). His parts hang on drive targets
+/// that keep them closing at their own speed after the solve gave the body his
+/// momentum (the skater does not lose it with the board), so each solve's
+/// approach would explain the same collision again.
+#[derive(Clone, Copy, Debug, Default)]
+struct Collision {
+    /// The most his closing explained in any solve of the contact (`closing_explains`).
+    explained: f32,
+    /// What the solves reported of it so far.
+    delivered: f32,
 }
 
 impl ContactEpisodes {
@@ -515,11 +547,11 @@ impl ContactEpisodes {
         if approach.struck {
             self.placed.remove(&tag);
         }
-        if !self.placed.contains(&tag) && !self.hit.contains(&tag) {
+        if !self.placed.contains(&tag) && !self.hit.contains_key(&tag) {
             if begins_placed(approach) {
                 self.placed.insert(tag);
             } else {
-                self.hit.insert(tag);
+                self.hit.insert(tag, Collision::default());
             }
         }
         if self.placed.contains(&tag) {
@@ -527,7 +559,15 @@ impl ContactEpisodes {
             let weights = Exchange { rider_velocity_change: 0.0, ..*exchange };
             return exchange_bound(impulse, 0.0, &weights);
         }
-        exchange_bound(impulse, approach.speed, exchange)
+        let collision = self.hit.entry(tag).or_default();
+        let closing = closing_explains(exchange.rider_mass, exchange.body_mass, approach.speed);
+        collision.explained = collision.explained.max(closing);
+        let left = closing.min(collision.explained - collision.delivered).max(0.0);
+        let parts = ExchangeParts::of(impulse, left, exchange);
+        let allowed = parts.collision + parts.per_solve;
+        let reported = (impulse.x * impulse.x + impulse.y * impulse.y + impulse.z * impulse.z).sqrt().min(allowed);
+        collision.delivered += (reported - parts.per_solve).clamp(0.0, parts.collision);
+        allowed
     }
 
     /// Ends the solve: the bodies the rider had a contact with in it
@@ -535,7 +575,7 @@ impl ContactEpisodes {
     pub fn end_solve(&mut self, in_contact: impl IntoIterator<Item = u32>) {
         let in_contact: std::collections::HashSet<u32> = in_contact.into_iter().collect();
         self.placed.retain(|tag| in_contact.contains(tag));
-        self.hit.retain(|tag| in_contact.contains(tag));
+        self.hit.retain(|tag, _| in_contact.contains(tag));
     }
 
     pub fn is_placed(&self, tag: u32) -> bool {
