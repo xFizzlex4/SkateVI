@@ -1316,6 +1316,7 @@ Track* obj_new(const ebounds::Obj& o, ULONGLONG now) {
             bsite::Site& st = s.sites[i];
             if (st.bound || !bsite::same_site(st, o.model, p)) continue;
             st.bound = t.id;
+            st.shape = bsite::File::kPending;
             t.site = static_cast<int>(i);
             DLOGI("bridge site %zu %s bound to entity #%u at (%.2f, %.2f, %.2f); site %s, %s pose", i, st.name.c_str(),
                   t.id, o.pos.x, o.pos.y, o.pos.z, st.dyn ? "DYNAMIC" : "static", st.cached ? "cached" : "placement");
@@ -2169,6 +2170,8 @@ bool obj_body(Track& t, SvDynamicBody& b, ULONGLONG now) {
 constexpr const char* kNoSiteTemplate = "no raw file template";
 constexpr const char* kOwnDamagedShape = "own damaged shape";
 constexpr const char* kNoPose = "no pose";
+constexpr const char* kShapeUnread = "the runtime's static copy is not read yet";
+constexpr const char* kShapeDiffers = "the runtime's shape is not the file template";
 const char* static_refusal(const Track& t) {
     State& s = S();
     if (t.site >= 0) {
@@ -2183,10 +2186,11 @@ const char* static_refusal(const Track& t) {
 }
 
 // A bound bridge site entity's refusal as the site reads it (bsite::on_bound): template or pose not read yet (wait),
-// a damaged shape (the site's file-template copy is wrong), anything else not decided yet, or none (file-true).
+// a damaged shape or a runtime shape that is not the file template (the site's file-template copy is wrong), anything
+// else not decided yet, or none (file-true).
 bsite::File site_file(const char* no) {
     if (no == kNoSiteTemplate || no == kNoPose) return bsite::File::kNoPose;
-    if (no == kOwnDamagedShape) return bsite::File::kRefused;
+    if (no == kOwnDamagedShape || no == kShapeDiffers) return bsite::File::kRefused;
     return no ? bsite::File::kPending : bsite::File::kTrue;
 }
 
@@ -2285,6 +2289,33 @@ std::vector<SvHostTri> fetch_static_copy(void* rt, const Track& t) {
     return out;
 }
 
+// A bound site entity's shape, decided once per bind (bsite::shape_check): the runtime's static copy of its body and
+// the site's file template, both boxed in the body's frame at its last sent pose `at`. While the body moves the copy
+// is posed at an older pose than `at`: wait. Null: the file template is the shape the runtime uses.
+const char* site_shape_refusal(void* rt, const Track& t, bsite::Site& site, const mover::Pose& at) {
+    if (site.shape == bsite::File::kPending && !t.moving) {
+        bsite::Box copy, file;
+        for (const SvHostTri& tri : fetch_static_copy(rt, t))
+            for (const SvVec3& w : {tri.a, tri.b, tri.c}) {
+                const float wp[3] = {w.x, w.y, w.z};
+                float l[3];
+                bsite::to_frame(at, wp, l);
+                bsite::grow(copy, l);
+            }
+        const ebounds::Model& m = *ebounds::model(t.model);  // static_refusal: the site's template is loaded
+        for (size_t i = 0; i + 3 <= m.tris.size(); i += 3) bsite::grow(file, &m.tris[i]);
+        float gap = 0;
+        site.shape = bsite::shape_check(copy, file, &gap);
+        if (site.shape != bsite::File::kPending)
+            DLOGI("bridge site %d %s: entity #%u %s (%016llX) runtime shape %s its file template, largest box face gap "
+                  "%.2f m (tolerance %.2f m)%s", t.site, site.name.c_str(), t.id, ebounds::name_of(t.model),
+                  static_cast<unsigned long long>(t.model), site.shape == bsite::File::kTrue ? "matches" : "DIFFERS from",
+                  gap, bsite::kShapeBoxTolM, site.shape == bsite::File::kTrue ? "" : ": the site stays dynamic");
+    }
+    if (site.shape == bsite::File::kTrue) return nullptr;
+    return site.shape == bsite::File::kRefused ? kShapeDiffers : kShapeUnread;
+}
+
 // Each tick a mover is posed (obj_body ok). Promote: the pose has not moved (mover_read) for dyn_mover_static_ms, and
 // the runtime gave its static copy (`fetch_static_copy`; none: wait dyn_mover_static_ms again).
 // Demote at once: mover_read saw motion, or the pose drifted from the promoted one (1 cm / 0.2 deg), or it is no
@@ -2298,9 +2329,10 @@ void promote_check(void* rt, Track& t, ULONGLONG now) {
     cur.o[0] = t.origin.x, cur.o[1] = t.origin.y, cur.o[2] = t.origin.z;
     st.o[0] = t.sorg.x, st.o[1] = t.sorg.y, st.o[2] = t.sorg.z;
     const mover::Delta d = mover::delta(st, cur, 0);
-    const char* no = static_refusal(t);
-    const ULONGLONG since = std::max(t.moved_at, t.first_listed);
     bsite::Site* site = t.site >= 0 ? &s.sites[static_cast<size_t>(t.site)] : nullptr;
+    const char* no = static_refusal(t);
+    if (site && !no) no = site_shape_refusal(rt, t, *site, cur);
+    const ULONGLONG since = std::max(t.moved_at, t.first_listed);
     if (site) {  // 2026-12-14 (owner) bridge sites: start static at the site's pose, or take its copy out of the world
         const mover::Delta sd = mover::delta(site->pose, cur, 0);
         switch (bsite::on_bound(*site, t.promoted, site_file(no), cur)) {

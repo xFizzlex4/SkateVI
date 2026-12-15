@@ -125,6 +125,38 @@ int main() {
         settle(next, lowered);      // it stood still dyn_mover_static_ms: lowered from now on (and cached)
         CHECK(emits(next, true) && !mover::moved(mover::delta(lowered, next.pose, 0)));
     }
+    {  // the runtime's shape of a bound leaf vs the site's file template, both boxed in the leaf's frame
+        // arrange: bridge 11's deck template, and a runtime copy of it posed at a raised (30 deg) pose
+        mover::Pose raised = a.pose;
+        const float c = std::cos(0.5236f), s = std::sin(0.5236f);
+        for (int k = 0; k < 3; ++k) {
+            const float r = a.pose.ax[0][k], u = a.pose.ax[2][k];
+            raised.ax[0][k] = c * r + s * u, raised.ax[2][k] = -s * r + c * u;
+        }
+        const float deck[2][3] = {{-29.2f, -3.0f, -0.5f}, {0.0f, 3.0f, 0.5f}};
+        Box file;
+        for (const auto& p : deck) grow(file, p);
+        auto copy_box = [&](float top_off_m) {
+            Box b;
+            for (const auto& p : deck) {
+                float l[3] = {p[0], p[1], p[2] + (&p == &deck[1] ? top_off_m : 0.0f)}, w[3], back[3];
+                world(raised, l, w);
+                to_frame(raised, w, back);
+                grow(b, back);
+            }
+            return b;
+        };
+        const Box matching = copy_box(0.09f), gate_arm = copy_box(13.0f), not_yet;
+        float matching_gap = -1, gate_arm_gap = -1, not_yet_gap = -1;
+        // act
+        const File matched = shape_check(matching, file, &matching_gap);
+        const File refused = shape_check(gate_arm, file, &gate_arm_gap);
+        const File waits = shape_check(not_yet, file, &not_yet_gap);
+        // assert: 0.09 m off (upstream's drawbridge log) is the template, 13 m off is not, no copy yet waits
+        CHECK(matched == File::kTrue && near(matching_gap, 0.09f));
+        CHECK(refused == File::kRefused && near(gate_arm_gap, 13.0f));
+        CHECK(waits == File::kPending);
+    }
     std::printf(g_fail ? "bridge_sites_test: %d FAILED\n" : "bridge_sites_test: all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }
