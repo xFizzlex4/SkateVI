@@ -10,6 +10,7 @@ use crate::game::Game;
 use crate::maprails::{cos_deg, py_min};
 use crate::placement::{find, glob};
 use crate::pymath::{py_hypot, py_max, py_round_n, NeumaierSum};
+use svwc::zbn::EnvelopeUnion;
 use crate::zbn::{self, add, cross, dot, mulv, sub, u16_at, u8_at, ptr_at, vec3_at, Bad, Mat, Tri, V3, R};
 use crate::{Log, Progress};
 use anyhow::Result;
@@ -28,7 +29,6 @@ const PROP_WORDS: [&str; 15] = [
     "barrier", "cone", "roadblock", "divider", "bollard", "barricade", "jersey", "sawhorse", "roadwork", "bench", "fence",
     "trashcan", "dumpster", "hydrant", "_bin_",
 ];
-const BOX_ENVELOPE: f64 = 0.5;
 const MAX_CELL: f64 = 0.12;
 const MIN_PIECE: f64 = 0.06;
 const T_WHEEL: u8 = 8;
@@ -503,14 +503,13 @@ struct Template {
 }
 
 fn make_template(pieces: Vec<Piece>, log: &mut Vec<String>) -> R<Template> {
-    let mut union = None;
-    let nb: Vec<&Piece> = pieces.iter().filter(|p| !p.is_box).collect();
-    if nb.len() >= 3 {
-        let boxes = nb.iter().map(|p| p.bbox()).collect::<R<Vec<_>>>()?;
-        let lo: Vec<f64> = (0..3).map(|k| boxes.iter().map(|b| b.0[k]).reduce(py_min).unwrap()).collect();
-        let hi: Vec<f64> = (0..3).map(|k| boxes.iter().map(|b| b.1[k]).reduce(py_max).unwrap()).collect();
-        union = Some(((hi[0] - lo[0]) * (hi[1] - lo[1]) * (hi[2] - lo[2]), [lo[0], lo[1], lo[2]], [hi[0], hi[1], hi[2]]));
-    }
+    let non_box = pieces.iter().filter(|p| !p.is_box).collect::<Vec<_>>();
+    // the other pieces' boxes are read only where there can be a union (as the Python reference does)
+    let union = if non_box.len() >= 3 {
+        EnvelopeUnion::of(&non_box.iter().map(|p| p.bbox()).collect::<R<Vec<_>>>()?)
+    } else {
+        None
+    };
     let (mut kept, mut env, mut small) = (Vec::new(), 0, 0);
     for p in pieces {
         let (mn, mx) = p.bbox()?;
@@ -519,21 +518,16 @@ fn make_template(pieces: Vec<Piece>, log: &mut Vec<String>) -> R<Template> {
             small += 1;
             continue;
         }
-        if let Some((u, ulo, uhi)) = union.filter(|x| x.0 != 0.0) {
-            // 2026-12-10: an envelope also encloses the other pieces; a big leg box next to a small light (traffic
-            // barricade: 11 boxes around 4 small round pieces) was dropped by the volume test alone
-            let encloses = (0..3).all(|k| mn[k] <= ulo[k] + 0.05 && mx[k] >= uhi[k] - 0.05);
-            if p.is_box && encloses && ext[0] * ext[1] * ext[2] > BOX_ENVELOPE * u {
-                env += 1;
-                log.push(format!(
-                    "    envelope box dropped: {:.2} x {:.2} x {:.2} m ({:.0} % of the other pieces' union box)",
-                    ext[0],
-                    ext[1],
-                    ext[2],
-                    100.0 * ext[0] * ext[1] * ext[2] / u
-                ));
-                continue;
-            }
+        if let Some(union) = union.filter(|u| p.is_box && u.is_envelope(mn, mx)) {
+            env += 1;
+            log.push(format!(
+                "    envelope box dropped: {:.2} x {:.2} x {:.2} m ({:.0} % of the other pieces' union box)",
+                ext[0],
+                ext[1],
+                ext[2],
+                100.0 * ext[0] * ext[1] * ext[2] / union.volume
+            ));
+            continue;
         }
         kept.push(p);
     }

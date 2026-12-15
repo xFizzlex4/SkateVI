@@ -169,7 +169,7 @@ impl Primitive {
     }
 
     /// Model-space bounding box.
-    fn bounds(&self) -> (V3, V3) {
+    pub fn bounds(&self) -> (V3, V3) {
         match *self {
             Primitive::Sphere { c, r } => (sub(c, [r; 3]), add(c, [r; 3])),
             Primitive::Capsule { a, b, r } => {

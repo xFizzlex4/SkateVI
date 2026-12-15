@@ -39,7 +39,7 @@ pub fn generator_version() -> u32 {
     svwc::zbn::PROP_TRANSLATION
 }
 
-/// `--version-number`'s line: the file format and the generator_version the bake writes ("2 6"), as the bake's header
+/// `--version-number`'s line: the file format and the generator_version the bake writes ("2 7"), as the bake's header
 /// holds them (bytes 4..8 and 8..12); Setup rebakes when either differs.
 pub fn version_line() -> String {
     format!("{} {}", svwc::prop_cache::FORMAT_VERSION, generator_version())
