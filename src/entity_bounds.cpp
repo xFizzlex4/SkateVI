@@ -345,6 +345,7 @@ void init(const vise_host_api_v1* host, const std::wstring& ini) {
     c.on = ini_num(ini, "bnd_on", 1) != 0;
     c.tri_budget = std::clamp(static_cast<int>(ini_num(ini, "bnd_tri_budget", 9000)), 0, 100000);
     c.props = ini_num(ini, "bnd_props", 1) != 0;
+    c.scan_ms = std::clamp(static_cast<int>(ini_num(ini,"bnd_scan_ms",12)),0,100);
     c.props_radius = std::clamp(static_cast<float>(ini_num(ini, "bnd_props_radius", 25)), 5.0f, 80.0f);
     c.props_ms = std::clamp(static_cast<int>(ini_num(ini, "bnd_props_ms", 500)), 100, 10000);
     c.props_max = std::clamp(static_cast<int>(ini_num(ini, "bnd_props_max", 40)), 1, 128);
@@ -450,6 +451,9 @@ void init(const vise_host_api_v1* host, const std::wstring& ini) {
           narrow(s.dir).c_str(), s.index.size(), veh, props, objs, s.wanted.size(), c.tri_budget,
           c.props ? "ON" : "off", c.props_radius, c.props_ms, c.props_max, c.objects_all ? ", every templated object" : "",
           c.rails ? "ON" : "off", c.still_ms, c.still_speed, c.rails_radius, c.view ? "on" : "off");
+    BLOGI("object scan time cap: bnd_scan_ms=%d (0 walks every entity in one tick; a cut scan does not drop props it "
+          "did not reach)",
+          c.scan_ms);
     if (s.index.empty())
         BLOGW("no templates in %s: run  python -I code/tools/re/gen_skate_entity_bounds.py --vehicles  (game closed or "
               "not; read at the next start)", narrow(s.dir).c_str());
@@ -607,11 +611,25 @@ void scan_abort(ScanJob& j) {
     j.active = false;
 }
 
-int scan_step(ScanJob& j, int budget, std::vector<Obj>& out) {
+int scan_step(ScanJob& j, int budget, std::vector<Obj>& out, bool time_capped) {
     State& s = S();
     if (!j.active) return -1;
     const int last = std::min(j.count, 256);
+    // Scan budget adapted from Zyder99/vise-skate, commit acbc4ce.
+    const bool timed = time_capped && s.cfg.scan_ms > 0 && s.freq.QuadPart > 0;
+    LARGE_INTEGER w0{};
+    QueryPerformanceCounter(&w0);
     for (int n = 0; n < budget && j.i < last && j.produced < j.max; ++n, ++j.i) {
+        if (timed && (n & 7) == 7) {
+            LARGE_INTEGER now{};
+            QueryPerformanceCounter(&now);
+            const double walked_ms = static_cast<double>(now.QuadPart - w0.QuadPart) * 1000.0 /
+                                     static_cast<double>(s.freq.QuadPart);
+            if (walked_ms >= static_cast<double>(s.cfg.scan_ms)) {
+                j.cut = true;
+                break;
+            }
+        }
         vise::NativeCall it;
         it.push_i32(j.i);
         it.push_u64(j.set);
@@ -660,7 +678,7 @@ int scan_step(ScanJob& j, int budget, std::vector<Obj>& out) {
         ++s.scan_failed;
         return -1;
     }
-    if (j.i < last && j.produced < j.max) return 0;
+    if (!j.cut && j.i < last && j.produced < j.max) return 0;
     scan_abort(j);
     if (s.scans == 1 || (s.scans % 120) == 0)
         BLOGI("object scan %u at (%.1f, %.1f, %.1f) r %.1f m: %d entities, %d become bodies (prop template or marked; "

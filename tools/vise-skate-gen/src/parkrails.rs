@@ -19,10 +19,10 @@ use std::hint::black_box;
 use std::path::{Path, PathBuf};
 use vicerpf_core::hash::name64;
 
-type V = [f64; 3];
-type Q = [f64; 4];
+pub type V = [f64; 3];
+pub type Q = [f64; 4];
 
-const SUBURBS: &str = "levels.rpf/levels/americas/map/environment/island_01/city/suburbs_south";
+pub const SUBURBS: &str = "levels.rpf/levels/americas/map/environment/island_01/city/suburbs_south";
 const NAMES: [&str; 9] = [
     "ss_24_ground_structure_01",
     "ss_24_ground_structure_01_a",
@@ -141,10 +141,10 @@ struct Rail {
     kind: u8,
 }
 
-fn qconj(q: Q) -> Q {
+pub fn qconj(q: Q) -> Q {
     [-q[0], -q[1], -q[2], q[3]]
 }
-fn qrot(q: Q, v: V) -> V {
+pub fn qrot(q: Q, v: V) -> V {
     let [x, y, z, w] = q;
     let (cx, cy, cz) = (y * v[2] - z * v[1], z * v[0] - x * v[2], x * v[1] - y * v[0]);
     let (ccx, ccy, ccz) = (y * cz - z * cy, z * cx - x * cz, x * cy - y * cx);
@@ -688,11 +688,12 @@ fn parse_ymaps(meta: &BTreeMap<String, Vec<u8>>) -> Vec<Ent> {
     out
 }
 
-/// The 9 park structures' placements (ss_24_hd* ymaps): name -> [(pos, quat, ymap)].
-fn find_entities(meta: &BTreeMap<String, Vec<u8>>) -> HashMap<&'static str, Vec<(V, Q, String)>> {
+/// The placements of `names` in the park's ss_24_hd* ymaps: name -> [(pos, quat, ymap)] (ymap quaternion, conjugate it to
+/// rotate local -> world; ramps.rs reuses this for the ss_24 palette pieces).
+pub fn find_entities<'a>(meta: &BTreeMap<String, Vec<u8>>, names: &[&'a str]) -> HashMap<&'a str, Vec<(V, Q, String)>> {
     let mut ents: HashMap<&str, Vec<(V, Q, String)>> = HashMap::new();
     for (f, d) in meta.iter().filter(|(f, _)| f.starts_with("ss_24_hd")) {
-        for n in NAMES {
+        for &n in names {
             let key = name64(n).to_le_bytes();
             let find = |from: usize| d.get(from..).and_then(|t| t.windows(8).position(|w| w == key)).map(|i| i + from);
             let mut i = find(0);
@@ -906,7 +907,7 @@ pub fn run(game: &Game, gen: &Path, prog: &Progress) -> Result<()> {
 
     // 2. park structures (world) -> runtime lips -> narrow tops
     prog.report(10.0, "park structures");
-    let sents = find_entities(&meta);
+    let sents = find_entities(&meta, &NAMES);
     let mut prims: Vec<Prim> = Vec::new();
     for n in NAMES {
         let Some(list) = sents.get(n) else {

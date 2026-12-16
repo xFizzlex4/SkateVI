@@ -113,6 +113,22 @@ endif()
 option(VISE_SKATE_TESTS "Build vise-skate's standalone tests" OFF)
 if(VISE_SKATE_TESTS)
     enable_testing()
+    # These standalone checks use assert, including in Release builds.
+    foreach(check IN ITEMS replay_controller_test park_editor_test flight_test replay_mouse_test
+                           replay_pacing_test park_scale_test replay_quarter_test replay_sound_test keybinds_test)
+        add_executable(${check} tests/${check}.cpp)
+        target_compile_features(${check} PRIVATE cxx_std_20)
+        target_include_directories(${check} PRIVATE src "${SK8V_INCLUDE_DIR}")
+        target_compile_definitions(${check} PRIVATE NOMINMAX)
+        if(MSVC)
+            target_compile_options(${check} PRIVATE /UNDEBUG /EHsc /utf-8)
+        else()
+            target_compile_options(${check} PRIVATE -UNDEBUG)
+        endif()
+        target_link_libraries(${check} PRIVATE user32)
+        add_test(NAME ${check} COMMAND ${check})
+    endforeach()
+
     # 2026-12-09 runtime-data: the plugin's data file loader (src/skate_data.cpp) on synthetic files and, with
     # generated/data present, on the real files compared entry by entry with the generators' reference headers
     set(VISE_SKATE_REFERENCE_DIR "${VISE_SKATE_GENERATED_DIR}/include" CACHE PATH
@@ -166,6 +182,8 @@ if(VISE_SKATE_TESTS)
         target_compile_options(auto_coll_test PRIVATE /W4 /permissive- /utf-8 /EHsc)
     endif()
     # 2026-12-10 (user): mover / fixed / prop tiers by model name, pose deltas, derived turn speed (mover_core.hpp)
+    add_test(NAME auto_coll_test COMMAND auto_coll_test)
+
     add_executable(mover_core_test tests/mover_core_test.cpp)
     target_compile_features(mover_core_test PRIVATE cxx_std_20)
     if(MSVC)

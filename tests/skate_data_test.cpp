@@ -154,6 +154,12 @@ static void self_tests() {
               t.models.empty());
         CHECK(!ramp_data::parse(file("SKRM", 1, ramp_payload(0, 2, 5)), t) && t.info.status == Status::bad_payload);
         CHECK(!ramp_data::parse(file("SKRM", 0, ramp_payload(0, 2, 0)), t) && t.models.empty());
+        // 2026-12-14: the empty palette (categories, no triangles, no models) is a valid file, not a missing one
+        W e;
+        e.put<uint32_t>(1);
+        e.str("ramps"), e.str("Ramps");
+        e.put<uint32_t>(0);
+        CHECK(ramp_data::parse(file("SKRM", 0, e.b), t) && t.info.ok() && t.models.empty() && t.categories.size() == 1);
     }
 
     // park rails: round trip + template range

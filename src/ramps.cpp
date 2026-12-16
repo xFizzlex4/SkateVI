@@ -23,6 +23,7 @@
 #include <fstream>
 #include <iterator>
 #include <sstream>
+#include <string_view>
 
 namespace ramps {
 namespace {
@@ -33,6 +34,7 @@ constexpr uint64_t REQUEST_MODEL = 0x9DB903CF05D701C5ull;                  // u6
 constexpr uint64_t HAS_MODEL_LOADED = 0x622A2E49ED7C4747ull;               // u64 -> b
 constexpr uint64_t SET_MODEL_AS_NO_LONGER_NEEDED = 0xD742B065B5269106ull;  // u64 ->
 constexpr uint64_t IS_MODEL_IN_CDIMAGE = 0x8E930071290C4928ull;            // u64 -> b
+constexpr uint64_t IS_MODEL_VALID = 0xF848F103C6D37271ull;                 // u64 -> b (board.cpp)
 constexpr uint64_t GET_MODEL_DIMENSIONS = 0x2FAB58182347222Aull;           // u64, ptr v3, ptr v3 (16-aligned)
 constexpr uint64_t DELETE_OBJECT = 0x78DD3D9C6CE6EBD9ull;                  // ptr to 16-aligned handle
 constexpr uint64_t DELETE_ENTITY = 0x42E65B68B32C7387ull;                  // ptr to 16-aligned handle
@@ -101,6 +103,8 @@ struct Placed {
     uint32_t id = 0;
     int model = 0;
     float x = 0, y = 0, z = 0, h = 0;  // entity origin, heading (radians)
+    float scale = 1.0f;
+    int requested_lod=0;
     float pt = 0, rl = 0;              // 2026-12-09 forge2: pitch / roll (radians); tilted = ever set (rotation path)
     bool tilted = false;
     // entity
@@ -146,6 +150,14 @@ struct State {
     board::SpawnJob jobs[kJobs];
     bool job_used[kJobs] = {};
     std::vector<int> orphans;  // job slots whose placement went away (the object is deleted when the task finishes)
+    // 2026-12-14 donors: per model, its vise-vfs override (<bin>\mods\stream\vise_skate\ss24\<name>.zdr) state
+    enum class Vfs : uint8_t { unchecked, plain, wait, good, bad };
+    Vfs vfs[ramp_data::kMaxModels] = {};
+    char vfs_kind[ramp_data::kMaxModels][24] = {};  // the last "[vise-vfs] [stream:<kind>]" about the file
+    ULONGLONG vfs_since[ramp_data::kMaxModels] = {};
+    std::wstring bin;          // the VISE folder (the ini is <bin>\plugins\vise-skate.ini)
+    uint64_t log_off = 0;      // vise.log bytes read
+    ULONGLONG next_scan = 0;
     std::vector<Pending> pending;           // deletes awaiting the next-tick readback
     Op op = Op::place;
     bool op_pending = false;
@@ -156,6 +168,7 @@ struct State {
     uint32_t last_cleared = 0, last_appended = 0;
     ULONGLONG next_stats = 0;
     // 2026-12-09 forge: streaming centre override (the editor camera), the layout name written with ramps.json
+    uint32_t editorPriority=0;
     bool center_on = false;
     float center_x = 0, center_y = 0;
     std::wstring dir;     // <plugin dir>\skate
@@ -348,6 +361,9 @@ void pending_tick() {
 }
 
 // ---- persistence ----
+// The palette may be empty (2026-12-14: the GTA VI props were scrapped): no selected model then.
+const char* sel_id() { return S().sel >= 0 && S().sel < kModelCount ? kModels[S().sel].id : ""; }
+
 int model_index(const std::string& id) {
     for (int i = 0; i < kModelCount; ++i)
         if (id == kModels[i].id) return i;
@@ -359,7 +375,7 @@ bool write_file(const std::wstring& path, const std::string& layout) {
     State& s = S();
     if (s.no_models) return false;  // 2026-12-09 runtime-data: no model table: never overwrite the user's files
     ramps_store::File f;
-    f.selected = kModels[s.sel].id;
+    f.selected = sel_id();
     f.layout = layout;
     {
         SYSTEMTIME st{};
@@ -370,7 +386,7 @@ bool write_file(const std::wstring& path, const std::string& layout) {
         f.saved = t;
     }
     for (const Placed& p : s.placed)
-        f.ramps.push_back({kModels[p.model].id, p.x, p.y, p.z, rad2deg(p.h), rad2deg(p.pt), rad2deg(p.rl)});
+        f.ramps.push_back({kModels[p.model].id, p.x, p.y, p.z, rad2deg(p.h), rad2deg(p.pt), rad2deg(p.rl), p.scale});
     const std::string text = ramps_store::to_json(f);
     const std::wstring tmp = path + L".tmp";
     {
@@ -391,14 +407,14 @@ bool write_file(const std::wstring& path, const std::string& layout) {
 void save() {
     State& s = S();
     if (write_file(s.path, s.layout))
-        RLOGI("saved %zu placements (model '%s') -> %ls", s.placed.size(), kModels[s.sel].id, s.path.c_str());
+        RLOGI("saved %zu placements (model '%s') -> %ls", s.placed.size(), sel_id(), s.path.c_str());
 }
 
 void load() {
     State& s = S();
     std::ifstream in(s.path, std::ios::binary);
     if (!in) {
-        RLOGI("no %ls yet (nothing placed): model '%s' (ini ramps_model)", s.path.c_str(), kModels[s.sel].id);
+        RLOGI("no %ls yet (nothing placed): model '%s' (ini ramps_model)", s.path.c_str(), sel_id());
         return;
     }
     std::stringstream ss;
@@ -425,12 +441,14 @@ void load() {
         p.model = m;
         p.x = e.x, p.y = e.y, p.z = e.z;
         p.h = e.heading_deg * 0.0174532925f;
+        p.scale = e.scale;
         p.pt = e.pitch_deg * 0.0174532925f, p.rl = e.roll_deg * 0.0174532925f;  // 2026-12-09 forge2
         p.tilted = p.pt != 0.0f || p.rl != 0.0f;
         s.placed.push_back(std::move(p));
     }
-    RLOGI("loaded %zu placements from %ls (model '%s'; %d skipped as malformed, %d with an unknown model)",
-          s.placed.size(), s.path.c_str(), kModels[s.sel].id, skipped, unknown);
+    RLOGI("loaded %zu placements from %ls (model '%s'; %d skipped as malformed, %d skipped for a piece that is no longer "
+          "in the palette)",
+          s.placed.size(), s.path.c_str(), sel_id(), skipped, unknown);
 }
 
 // ---- geometry ----
@@ -438,11 +456,12 @@ float plan_dist(const Placed& p, float x, float y) {
     const ramp_data::Model& md = kModels[p.model];
     float ax[2], ay[2];
     ramps_store::axes_xy(p.h, ax, ay);
-    const float cx = (md.lo[0] + md.hi[0]) * 0.5f, cy = (md.lo[1] + md.hi[1]) * 0.5f;
+    const float cx = (md.lo[0] + md.hi[0]) * (.5f*p.scale), cy = (md.lo[1] + md.hi[1]) * (.5f*p.scale);
     return std::hypot(p.x + ax[0] * cx + ay[0] * cy - x, p.y + ax[1] * cx + ay[1] * cy - y);
 }
 
-void to_world(const Placed& p, const float m[3], SvVec3& w) {
+void to_world(const Placed& p, const float local[3], SvVec3& w) {
+    const float m[3] = {local[0]*p.scale, local[1]*p.scale, local[2]*p.scale};
     w.x = p.O[0] + p.R[0][0] * m[0] + p.R[0][1] * m[1] + p.R[0][2] * m[2];
     w.y = p.O[1] + p.R[1][0] * m[0] + p.R[1][1] * m[1] + p.R[1][2] * m[2];
     w.z = p.O[2] + p.R[2][0] * m[0] + p.R[2][1] * m[1] + p.R[2][2] * m[2];
@@ -450,7 +469,7 @@ void to_world(const Placed& p, const float m[3], SvVec3& w) {
 
 // Local (model) plan coordinates of a world point (R orthonormal).
 void to_local(const Placed& p, float x, float y, float z, float& lx, float& ly, float& lz) {
-    const float d[3] = {x - p.O[0], y - p.O[1], z - p.O[2]};
+    const float d[3] = {(x - p.O[0])/p.scale, (y - p.O[1])/p.scale, (z - p.O[2])/p.scale};
     lx = p.R[0][0] * d[0] + p.R[1][0] * d[1] + p.R[2][0] * d[2];
     ly = p.R[0][1] * d[0] + p.R[1][1] * d[1] + p.R[2][1] * d[2];
     lz = p.R[0][2] * d[0] + p.R[1][2] * d[1] + p.R[2][2] * d[2];
@@ -459,7 +478,7 @@ void to_local(const Placed& p, float x, float y, float z, float& lx, float& ly, 
 // Apron height (bilinear over the 4 probed corners) at local plan (lx, ly).
 float apron_at(const Placed& p, float lx, float ly) {
     const ramp_data::Model& md = kModels[p.model];
-    const float m = S().cfg.clear_margin;
+    const float m = S().cfg.clear_margin/p.scale;
     const float x0 = md.lo[0] - m, x1 = md.hi[0] + m, y0 = md.lo[1] - m, y1 = md.hi[1] + m;
     const float u = std::clamp((lx - x0) / std::max(x1 - x0, 1e-3f), 0.0f, 1.0f);
     const float v = std::clamp((ly - y0) / std::max(y1 - y0, 1e-3f), 0.0f, 1.0f);
@@ -486,7 +505,7 @@ void readback(Placed& p) {
     for (int j = 0; j < 3; ++j) {
         R[0][j] = cols[j].x - o.x, R[1][j] = cols[j].y - o.y, R[2][j] = cols[j].z - o.z;
         const float L = std::sqrt(R[0][j] * R[0][j] + R[1][j] * R[1][j] + R[2][j] * R[2][j]);
-        worst_len = std::max(worst_len, std::fabs(L - 1.0f));
+        worst_len = std::max(worst_len, std::min(std::fabs(L - 1.0f), std::fabs(L - p.scale)));
         if (L > 1e-4f)
             for (int i = 0; i < 3; ++i) R[i][j] /= L;
     }
@@ -509,7 +528,7 @@ void readback(Placed& p) {
     std::memcpy(p.R, R, sizeof(R));
     p.O[0] = o.x, p.O[1] = o.y, p.O[2] = o.z;
     // apron corners (footprint + margin), probed from origin + 1.5 m; a miss or a jump > 0.75 m = the origin height
-    const float m = s.cfg.clear_margin;
+    const float m = s.cfg.clear_margin/p.scale;
     const float cx[4] = {md.lo[0] - m, md.hi[0] + m, md.hi[0] + m, md.lo[0] - m};
     const float cy[4] = {md.lo[1] - m, md.lo[1] - m, md.hi[1] + m, md.hi[1] + m};
     int probed = 0;
@@ -533,15 +552,20 @@ void readback(Placed& p) {
     p.tris.clear();
     p.tris.reserve(md.count + 2);
     const float* t = ramp_data::table().tris.data() + static_cast<size_t>(md.first) * 9;
-    for (uint32_t i = 0; i < md.count; ++i, t += 9) {
+    auto triangle=[&](const float* a,const float* b,const float* c){
         SvHostTri w{};
-        to_world(p, t, w.a);
-        to_world(p, t + 3, w.b);
-        to_world(p, t + 6, w.c);
+        to_world(p,a,w.a);
+        to_world(p,b,w.b);
+        to_world(p,c,w.c);
+        for (const auto& v : {w.a,w.b,w.c}) {
+            p.box_lo[0]=std::min(p.box_lo[0],v.x); p.box_hi[0]=std::max(p.box_hi[0],v.x);
+            p.box_lo[1]=std::min(p.box_lo[1],v.y); p.box_hi[1]=std::max(p.box_hi[1],v.y);
+        }
         w.material = md.material;
         p.tris.push_back(w);
-    }
-    if (s.cfg.apron) {
+    };
+    for(uint32_t i=0;i<md.count;++i,t+=9) triangle(t,t+3,t+6);
+    if (s.cfg.apron && probed > 0) {
         SvVec3 c[4];
         for (int k = 0; k < 4; ++k) {
             const float lm[3] = {cx[k], cy[k], 0.0f};
@@ -567,10 +591,40 @@ void readback(Placed& p) {
 }
 
 // ---- entity life ----
+void update_lod(Placed& p,float scale,bool verify=false){
+    const auto& md=kModels[p.model];
+    const float radius=ride_surface::reach(md.lo,md.hi,scale);
+    const int target=ride_surface::draw_distance(radius);
+    if(!verify && p.requested_lod==target)return;
+    vise::NativeCall c;
+    c.push_handle(p.ent);
+    c.push_i32(target);
+    if(!nat(0x58378840A04BF80Full,c,"SET_ENTITY_LOD_DIST"))return;
+    p.requested_lod=target;
+    if(verify){
+        vise::NativeCall q;
+        q.push_handle(p.ent);
+        if(nat(0xD56B797C20DBF2F3ull,q,"GET_ENTITY_LOD_DIST"))
+            RLOGI("draw distance #%u %s %.2fx: requested %d, read %d, radius %.1f",p.id,md.id,scale,target,q.return_i32(0),radius);
+    }
+}
+
+bool apply_scale(Placed& p, float value) {
+    vise::NativeCall c;
+    c.push_handle(p.ent);
+    c.push_f32(value);
+    if(!nat(0xCC3E4B57B7CE42ABULL, c, "_SET_OBJECT_SCALE"))return false;
+    update_lod(p,value);
+    return true;
+}
+
 void configure(Placed& p) {
+    p.requested_lod=0;
     const ramp_data::Model& md = kModels[p.model];
     ent_set(nh::SET_ENTITY_AS_MISSION_ENTITY, p.ent, {true, true}, "SET_ENTITY_AS_MISSION_ENTITY");
     set_pose(p.ent, p.x, p.y, p.z, p.h, p.tilted, p.pt, p.rl);
+    if (p.scale != 1 && !apply_scale(p,p.scale)) p.scale = 1;
+    update_lod(p,p.scale,true);
     ent_set(nh::FREEZE_ENTITY_POSITION, p.ent, {true}, "FREEZE_ENTITY_POSITION");
     model_void(nh::SET_MODEL_AS_NO_LONGER_NEEDED, md.key, "SET_MODEL_AS_NO_LONGER_NEEDED");
     if (p.held) ent_set(nh::SET_ENTITY_COLLISION, p.ent, {false, false, false}, "SET_ENTITY_COLLISION");  // 2026-12-09 forge
@@ -618,14 +672,27 @@ void drop_entity(Placed& p, const char* why) {
     p.tris.clear();
 }
 
-void fail(Placed& p, const char* why, bool job_leaked = false) {
+// 2026-12-14: retry = transient, retried in ramps_retry_ms. placement = a load or create-task timeout: this placement
+// stops (no retry loop) but the model stays placeable, so the next placement tries again. model = the model itself won't
+// create (not valid, refused, donor not bound): logged once, greyed out in the palettes, not tried again this session.
+enum class Give { retry, placement, model };
+
+void fail(Placed& p, const char* why, bool job_leaked = false, Give give = Give::retry) {
     State& s = S();
     ++s.failed;
-    RLOGW("#%u '%s' (%s): %s -> retry in %d s", p.id, kModels[p.model].id, kModels[p.model].name, why,
-          s.cfg.retry_ms / 1000);
+    if (give == Give::model)
+        RLOGW("#%u '%s' (%s 0x%016llX): %s -> greyed out, not tried again this session", p.id, kModels[p.model].id,
+              kModels[p.model].name, static_cast<unsigned long long>(kModels[p.model].key), why);
+    else if (give == Give::placement)
+        RLOGW("#%u '%s' (%s): %s -> this placement stops; place the piece again to retry", p.id, kModels[p.model].id,
+              kModels[p.model].name, why);
+    else
+        RLOGW("#%u '%s' (%s): %s -> retry in %d s", p.id, kModels[p.model].id, kModels[p.model].name, why,
+              s.cfg.retry_ms / 1000);
     if (p.st == St::model) model_void(nh::SET_MODEL_AS_NO_LONGER_NEEDED, kModels[p.model].key, "SET_MODEL_AS_NO_LONGER_NEEDED");
     p.st = St::failed;
-    p.retry_at = GetTickCount64() + static_cast<ULONGLONG>(s.cfg.retry_ms);
+    p.retry_at = give == Give::retry ? GetTickCount64() + static_cast<ULONGLONG>(s.cfg.retry_ms) : ~0ull;
+    if (give == Give::model) s.bad_model[p.model] = true;
     job_release(p.job, job_leaked);
 }
 
@@ -634,8 +701,13 @@ void spawn_step(Placed& p) {
     const ramp_data::Model& md = kModels[p.model];
     const ULONGLONG now = GetTickCount64();
     if (p.st == St::model) {
+        // 2026-12-14: before the first REQUEST_MODEL (VISE Menu's gate): a map archetype (ss_24 park pieces) is only
+        // registered while its map file is streamed in; this fails in one tick instead of a load timeout
+        if (p.ticks == 0 && !model_bool(nh::IS_MODEL_VALID, md.key, "IS_MODEL_VALID"))
+            return fail(p, "IS_MODEL_VALID false (archetype not registered here)", false, Give::model);
         ++p.ticks;
-        if (p.ticks > s.cfg.load_ticks) return fail(p, "model not loaded in time (ini ramps_load_ticks)");
+        if (p.ticks > s.cfg.load_ticks)
+            return fail(p, "model not loaded in time (ini ramps_load_ticks)", false, Give::placement);
         if (now >= p.next_request) {
             p.next_request = now + 500;
             model_void(nh::REQUEST_MODEL, md.key, "REQUEST_MODEL");
@@ -686,10 +758,13 @@ void spawn_step(Placed& p) {
         board::SpawnJob& j = s.jobs[p.job];
         const board::SpawnRes r = board::spawn_poll(j, h, why);
         if (r == board::SpawnRes::pending) return;
-        if (r == board::SpawnRes::failed) return fail(p, why, j.frames >= 300);  // timed out: left pinned, slot kept
+        if (r == board::SpawnRes::failed) {  // timed out: left pinned, slot kept; refused: the model is bad
+            const bool timed_out = j.frames >= 300;
+            return fail(p, why, timed_out, timed_out ? Give::placement : Give::model);
+        }
         job_release(p.job, false);
         p.ent = h;
-        if (!exists(h)) return fail(p, "DOES_ENTITY_EXIST false right after the task");
+        if (!exists(h)) return fail(p, "DOES_ENTITY_EXIST false right after the task", false, Give::placement);
         const uint64_t got = ent_model(h);
         p.st = St::live;
         ++s.created;
@@ -699,6 +774,96 @@ void spawn_step(Placed& p) {
               static_cast<unsigned long long>(got), got == md.key ? "ok" : "MISMATCH",
               static_cast<unsigned long long>(p.program));
     }
+}
+
+// ---- 2026-12-14 donor archetypes (ss_24 park pieces) ----
+// vise.log lines "[vise-vfs] [stream:<kind>] ...<name>.zdr" for every model, recorded before its first spawn too (the last kind
+// wins). Only the bytes added since the last scan are read; the log is rewritten at each game start.
+void vfs_scan() {
+    State& s = S();
+    const std::wstring path = s.bin + L"\\vise.log";
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    LARGE_INTEGER size{};
+    std::string buf;
+    if (GetFileSizeEx(h, &size)) {
+        const uint64_t end = static_cast<uint64_t>(size.QuadPart);
+        if (end < s.log_off) s.log_off = 0;
+        buf.resize(static_cast<size_t>(std::min<uint64_t>(end - s.log_off, 64ull << 20)));
+        LARGE_INTEGER at{};
+        at.QuadPart = static_cast<LONGLONG>(s.log_off);
+        DWORD got = 0;
+        if (buf.empty() || !SetFilePointerEx(h, at, nullptr, FILE_BEGIN) ||
+            !ReadFile(h, buf.data(), static_cast<DWORD>(buf.size()), &got, nullptr))
+            got = 0;
+        buf.resize(got);
+    }
+    CloseHandle(h);
+    const size_t last_nl = buf.rfind('\n');
+    if (last_nl == std::string::npos) return;
+    s.log_off += last_nl + 1;
+    for (size_t p = 0; p <= last_nl;) {
+        const size_t e = buf.find('\n', p);
+        const std::string_view line(buf.data() + p, e - p);
+        p = e + 1;
+        const size_t k = line.find("[vise-vfs] [stream:");
+        const size_t b = k == std::string_view::npos ? k : line.find(']', k + 19);
+        if (b == std::string_view::npos || b - (k + 19) >= sizeof(s.vfs_kind[0])) continue;
+        for (int m = 0; m < kModelCount; ++m) {
+            const std::string file = std::string(kModels[m].name) + ".zdr";
+            if (line.find(file) == std::string_view::npos) continue;
+            std::memcpy(s.vfs_kind[m], line.data() + k + 19, b - (k + 19));
+            s.vfs_kind[m][b - (k + 19)] = 0;
+        }
+    }
+}
+
+// A model whose drawable vise-vfs serves in place of a donor prop is requested only after vise-vfs bound the file: a
+// request first would load the stock prop and vise-vfs would then skip the override for the session
+// (2026-12-10-ztyp-custom-board.md). False while waiting; a skipped or failed bind (or none in 120 s) greys the model
+// out through fail(Give::model), and so does an ss24_ row whose override file is missing. Other models are not affected.
+bool donor_ready(Placed& p) {
+    State& s = S();
+    const int m = p.model;
+    const ramp_data::Model& md = kModels[m];
+    const ULONGLONG now = GetTickCount64();
+    if (s.vfs[m] == State::Vfs::unchecked) {
+        const std::string n = md.name;
+        const std::wstring f = s.bin + L"\\mods\\stream\\vise_skate\\ss24\\" + std::wstring(n.begin(), n.end()) + L".zdr";
+        const bool donor = GetFileAttributesW(f.c_str()) != INVALID_FILE_ATTRIBUTES;
+        s.vfs_since[m] = now;
+        if (!donor && !std::strncmp(md.id, "ss24_", 5)) {  // its override is missing: the stock donor would show
+            s.vfs[m] = State::Vfs::bad;
+            fail(p, "override file missing (install skipped mods\\stream\\vise_skate\\ss24?): the stock donor would show",
+                 false, Give::model);
+            return false;
+        }
+        s.vfs[m] = donor ? State::Vfs::wait : State::Vfs::plain;
+        if (donor) RLOGI("'%s': drawable served by vise-vfs over the donor %s (%ls): waiting for vise-vfs to bind it",
+                         md.id, md.name, f.c_str());
+    }
+    if (s.vfs[m] != State::Vfs::wait) return s.vfs[m] != State::Vfs::bad;
+    if (now >= s.next_scan) {
+        s.next_scan = now + 1000;
+        vfs_scan();
+    }
+    const char* k = s.vfs_kind[m];
+    char why[96];
+    if (!std::strcmp(k, "replaced_late") || !std::strcmp(k, "intercepted_at_mount") || !std::strcmp(k, "bound")) {
+        s.vfs[m] = State::Vfs::good;
+        RLOGI("'%s': vise-vfs %s %s.zdr after %llu ms: requesting it", md.id, k, md.name, now - s.vfs_since[m]);
+        return true;
+    }
+    if (k[0])  // "" = nothing logged about the file yet
+        std::snprintf(why, sizeof(why), "vise-vfs %s for %s.zdr: the stock donor prop would show", k, md.name);
+    else if (now - s.vfs_since[m] > 120000)
+        std::snprintf(why, sizeof(why), "vise-vfs logged nothing about %s.zdr in 120 s", md.name);
+    else
+        return false;
+    s.vfs[m] = State::Vfs::bad;
+    fail(p, why, false, Give::model);
+    return false;
 }
 
 void begin_spawn(Placed& p) {
@@ -764,6 +929,7 @@ void do_op(const vise::NativeHandle& ped) {
             if (static_cast<int>(s.placed.size()) >= s.cfg.max)
                 return RLOGW("place: %zu placements already (ini ramps_max %d): remove some first", s.placed.size(),
                              s.cfg.max);
+            if (!kModelCount) return RLOGW("place: the palette is empty");
             const ramp_data::Model& md = kModels[s.sel];
             const float h = ent_heading(ped);
             if (!std::isfinite(h)) return RLOGW("place: no player heading");
@@ -805,6 +971,7 @@ void do_op(const vise::NativeHandle& ped) {
             Placed& p = s.placed[static_cast<size_t>(i)];
             RLOGI("remove #%u '%s' at (%.2f, %.2f, %.2f)", p.id, kModels[p.model].id, p.x, p.y, p.z);
             drop_entity(p, "remove nearest");
+            s.emit.clear();
             s.placed.erase(s.placed.begin() + i);
             s.busy = -1;
             save();
@@ -813,6 +980,7 @@ void do_op(const vise::NativeHandle& ped) {
         case Op::clear: {
             RLOGI("clear all: %zu placements", s.placed.size());
             for (Placed& p : s.placed) drop_entity(p, "clear all");
+            s.emit.clear();
             s.placed.clear();
             s.busy = -1;
             save();
@@ -834,7 +1002,7 @@ void init(const vise_host_api_v1* host, const std::wstring& ini, const std::wstr
     const ramp_data::Table& rt = ramp_data::table();
     kModels = rt.info.ok() ? rt.models.data() : nullptr;
     kModelCount = rt.info.ok() ? static_cast<int>(rt.models.size()) : 0;
-    s.no_models = kModelCount == 0;
+    s.no_models = !rt.info.ok();  // a valid file with no models is the empty palette (2026-12-14), not a missing file
     c.collision = ini_num(ini, L"ramps_collision", 1) != 0;
     c.place_dist = static_cast<float>(std::clamp(ini_num(ini, L"ramps_place_dist", 2.0), 0.0, 30.0));
     c.rotate_deg = static_cast<float>(std::clamp(ini_num(ini, L"ramps_rotate_deg", 45.0), -180.0, 180.0));
@@ -854,6 +1022,12 @@ void init(const vise_host_api_v1* host, const std::wstring& ini, const std::wstr
     s.sel = std::max(model_index(c.model), 0);
     s.path = skate_dir + L"\\ramps.json";
     s.dir = skate_dir;  // 2026-12-09 forge: the layouts folder lives here
+    {  // <bin>\plugins\vise-skate.ini -> <bin> (as board.cpp's vise.log path)
+        const size_t a = ini.find_last_of(L"\\/");
+        const std::wstring dir = a == std::wstring::npos ? std::wstring(L".") : ini.substr(0, a);
+        const size_t b = dir.find_last_of(L"\\/");
+        s.bin = b == std::wstring::npos ? dir : dir.substr(0, b);
+    }
     std::string list;
     uint32_t tris = 0;
     for (int i = 0; i < kModelCount; ++i) {
@@ -892,11 +1066,21 @@ bool tick(const vise::NativeHandle& ped, float qx, float qy) {
     if (s.center_on) at = {s.center_x, s.center_y, 0.0f};  // 2026-12-09 forge: the editor camera streams them in
     const ULONGLONG now = GetTickCount64();
     const bool have_at = finite3(at);
+    // Conservatively include the entire piece before its first transform readback.
+    auto stream_distance=[&](const Placed& p){
+        if(s.center_on && p.id==s.editorPriority)return -2.f;
+        if(p.held)return -1.f;
+        const auto& md=kModels[p.model];
+        const float radius=ride_surface::reach(md.lo,md.hi,p.scale);
+        const float keep=radius*(s.center_on?3.5f:2.f);
+        if(s.center_on && p.scale>2.f && std::hypot(p.x-at.x,p.y-at.y)<ride_surface::draw_distance(radius)*.85f)return 0.f;
+        return std::max(0.f,std::hypot(p.x-at.x,p.y-at.y)-keep);
+    };
     // stream: delete far ones, check live ones, read back the new / rotated ones
     for (Placed& p : s.placed) {
-        const float d = have_at ? std::hypot(p.x - at.x, p.y - at.y) : 0.0f;
+        const float d = have_at ? stream_distance(p) : 0.0f;
         if (p.st == St::live) {
-            if (have_at && d > s.cfg.stream_out) {
+            if (have_at && d > s.cfg.stream_out && (!s.center_on || std::hypot(p.x-at.x,p.y-at.y)>p.requested_lod)) {
                 RLOGI("#%u '%s': %.0f m away: streamed out", p.id, kModels[p.model].id, d);
                 drop_entity(p, "streamed out");
                 continue;
@@ -940,9 +1124,9 @@ bool tick(const vise::NativeHandle& ped, float qx, float qy) {
         int best = -1;
         float bd = s.cfg.stream_in;
         for (int i = 0; i < static_cast<int>(s.placed.size()); ++i) {
-            const Placed& p = s.placed[static_cast<size_t>(i)];
-            if (p.st != St::absent || s.bad_model[p.model]) continue;
-            const float d = std::hypot(p.x - at.x, p.y - at.y);
+            Placed& p = s.placed[static_cast<size_t>(i)];
+            if (p.st != St::absent || s.bad_model[p.model] || !donor_ready(p)) continue;  // donor: wait for vise-vfs
+            const float d = stream_distance(p);
             if (d < bd) bd = d, best = i;
         }
         if (best >= 0) {
@@ -958,7 +1142,9 @@ bool tick(const vise::NativeHandle& ped, float qx, float qy) {
         for (int i = 0; i < static_cast<int>(s.placed.size()); ++i) {
             const Placed& p = s.placed[static_cast<size_t>(i)];
             if (p.st != St::live || !p.axes_ok || p.tris.empty() || p.held) continue;  // forge: held = moving
-            if (std::hypot(p.x - qx, p.y - qy) > s.cfg.world_radius + 10.0f) continue;
+            const float dx=std::max({0.f,p.box_lo[0]-qx,qx-p.box_hi[0]});
+            const float dy=std::max({0.f,p.box_lo[1]-qy,qy-p.box_hi[1]});
+            if (std::hypot(dx,dy) > s.cfg.world_radius + 10.0f) continue;
             s.emit.push_back(i);
             sig = (sig ^ (static_cast<uint64_t>(p.id) << 32 | p.rev)) * 1099511628211ull;
         }
@@ -974,6 +1160,17 @@ bool tick(const vise::NativeHandle& ped, float qx, float qy) {
         RLOGI("collision set changed: %zu ramps emitted (of %zu placed): a host world push is due", s.emit.size(),
               s.placed.size());
         return true;
+    }
+    return false;
+}
+
+// A live ramp may be the only available floor over water or a cache gap.
+bool supports(float x,float y,float max_z,float* z,SurfaceTest test) {
+    const State& s=S();
+    for(int i:s.emit){
+        const Placed& p=s.placed[static_cast<size_t>(i)];
+        if(x<p.box_lo[0] || x>p.box_hi[0] || y<p.box_lo[1] || y>p.box_hi[1]) continue;
+        if(test(p.tris,0,p.tris.size(),x,y,z,max_z))return true;
     }
     return false;
 }
@@ -997,10 +1194,10 @@ uint32_t append(std::vector<SvHostTri>& all, std::vector<uint8_t>& kinds) {
             const ramp_data::Model& md = kModels[p.model];
             float lx, ly, lz;
             to_local(p, cx, cy, (zmax + zmin) * 0.5f, lx, ly, lz);
-            const float m = s.cfg.clear_margin;
+            const float m = s.cfg.clear_margin/p.scale;
             if (lx < md.lo[0] - m || lx > md.hi[0] + m || ly < md.lo[1] - m || ly > md.hi[1] + m) continue;
             if (zmax - apron_at(p, lx, ly) <= s.cfg.clear_above) continue;  // ground level: kept
-            if (zmin > p.O[2] + md.hi[2] + top_pad) continue;               // above the ramp (a bridge): kept
+            if (zmin > p.O[2] + p.scale*md.hi[2] + top_pad) continue;               // above the ramp (a bridge): kept
             drop = true;
             break;
         }
@@ -1092,6 +1289,7 @@ int category_count() { return static_cast<int>(ramp_data::table().categories.siz
 const char* category_name(int c) { return c >= 0 && c < category_count() ? ramp_data::table().categories[static_cast<size_t>(c)].display : "?"; }
 int model_category(int m) { return m >= 0 && m < kModelCount ? kModels[m].category : -1; }
 float model_z_lift(int m) { return m >= 0 && m < kModelCount ? kModels[m].z_lift : 0.0f; }
+bool model_failed(int m) { return m >= 0 && m < kModelCount && S().bad_model[m]; }
 void model_box(int m, float lo[3], float hi[3]) {
     for (int k = 0; k < 3; ++k) {
         lo[k] = m >= 0 && m < kModelCount ? kModels[m].lo[k] : 0.0f;
@@ -1123,6 +1321,7 @@ uint32_t add(int model, float x, float y, float z, float h, const char* why) {
     RLOGI("add #%u '%s' (%s) (%s): origin (%.2f, %.2f, %.2f) heading %.1f deg", p.id, kModels[model].id,
           kModels[model].name, why, x, y, z, rad2deg(p.h));
     const uint32_t id = p.id;
+    if(s.center_on)s.editorPriority=id;
     s.placed.push_back(std::move(p));
     s.layout.clear();
     save();
@@ -1137,8 +1336,10 @@ bool info(uint32_t id, Info& out) {
     out.id = p.id;
     out.model = p.model;
     out.x = p.x, out.y = p.y, out.z = p.z, out.h = p.h;
+    out.scale = p.scale;
     out.pitch = p.pt, out.roll = p.rl;  // 2026-12-09 forge2
     out.live = p.st == St::live && p.ent.valid();
+    out.failed=p.st==St::failed;
     out.held = p.held;
     out.ent = p.ent;
     return true;
@@ -1162,6 +1363,22 @@ bool move(uint32_t id, float x, float y, float z, float h) {
         s.layout.clear();
         save();
     }
+    return true;
+}
+
+bool set_scale(uint32_t id, float value) {
+    const int i = find_id(id);
+    if (i < 0 || !(value >= .25f && std::isfinite(value))) return false;
+    Placed& p = S().placed[static_cast<size_t>(i)];
+    if (p.scale == value) return true;
+    if (p.st == St::live && p.ent.valid()) {
+        if (!apply_scale(p, value)) return false;
+        p.axes_ok = false;
+        p.tris.clear();
+        if (!p.held) p.readback_due = true;
+    }
+    p.scale = value;
+    if (!p.held) { S().layout.clear(); save(); }
     return true;
 }
 
@@ -1202,6 +1419,7 @@ void set_held(uint32_t id, bool held) {
     const bool live = p.st == St::live && p.ent.valid();
     if (live) {
         ent_set(nh::SET_ENTITY_COLLISION, p.ent, {!held, false, false}, "SET_ENTITY_COLLISION");
+        if (!held)update_lod(p,p.scale,true);
         if (!held) p.readback_due = true;  // frame read back next tick -> collision set changes -> push
     }
     RLOGI("#%u '%s' %s (entity %s): %s", p.id, kModels[p.model].id, held ? "grabbed" : "released",
@@ -1240,6 +1458,7 @@ bool remove(uint32_t id, const char* why) {
     Placed& p = s.placed[static_cast<size_t>(i)];
     RLOGI("remove #%u '%s' at (%.2f, %.2f, %.2f) (%s)", p.id, kModels[p.model].id, p.x, p.y, p.z, why);
     drop_entity(p, why);
+    s.emit.clear();
     s.placed.erase(s.placed.begin() + i);
     s.busy = -1;
     s.layout.clear();
@@ -1252,6 +1471,7 @@ void clear_all(const char* why) {
     if (s.no_models) return;  // 2026-12-09 runtime-data
     RLOGI("clear all (%s): %zu placements", why, s.placed.size());
     for (Placed& p : s.placed) drop_entity(p, why);
+    s.emit.clear();
     s.placed.clear();
     s.busy = -1;
     s.layout.clear();
@@ -1269,10 +1489,10 @@ uint32_t pick(float x, float y, float z, const vise::NativeHandle& hit_ent, floa
         const ramp_data::Model& md = kModels[p.model];
         float ax[2], ay[2];
         ramps_store::axes_xy(p.h, ax, ay);
-        const float dx = x - p.x, dy = y - p.y;
+        const float dx = (x - p.x)/p.scale, dy = (y - p.y)/p.scale;
         const float lx = dx * ax[0] + dy * ax[1], ly = dx * ay[0] + dy * ay[1];
         if (lx < md.lo[0] - 0.5f || lx > md.hi[0] + 0.5f || ly < md.lo[1] - 0.5f || ly > md.hi[1] + 0.5f) continue;
-        if (z < p.z + md.lo[2] - 1.0f || z > p.z + md.hi[2] + 1.0f) continue;
+        if (z < p.z + p.scale*md.lo[2] - 1.0f || z > p.z + p.scale*md.hi[2] + 1.0f) continue;
         const float d = plan_dist(p, x, y);
         if (d < bd) bd = d, best = p.id;
     }
@@ -1294,6 +1514,7 @@ bool owns_entity(const vise::NativeHandle& h) {
 void set_stream_center(bool on, float x, float y) {
     State& s = S();
     if (on != s.center_on) RLOGI("stream centre: %s", on ? "the editor camera" : "the player again");
+    if(!on)s.editorPriority=0;
     s.center_on = on && std::isfinite(x + y);
     s.center_x = x, s.center_y = y;
 }
@@ -1334,6 +1555,7 @@ bool layout_load(int slot) {
         return false;
     }
     for (Placed& p : s.placed) drop_entity(p, "layout load");
+    s.emit.clear();
     s.placed.clear();
     s.busy = -1;
     int unknown = 0;
@@ -1349,6 +1571,7 @@ bool layout_load(int slot) {
         p.model = m;
         p.x = e.x, p.y = e.y, p.z = e.z;
         p.h = e.heading_deg * 0.0174532925f;
+        p.scale = e.scale;
         p.pt = e.pitch_deg * 0.0174532925f, p.rl = e.roll_deg * 0.0174532925f;  // 2026-12-09 forge2
         p.tilted = p.pt != 0.0f || p.rl != 0.0f;
         s.placed.push_back(std::move(p));

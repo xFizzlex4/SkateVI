@@ -2,7 +2,7 @@
 
 How to ride, find your way around and build with vise-skate (Skate 3 skating in GTA VI). Everything here works with a
 controller. Button names are the ones printed on an Xbox pad: **LB / RB** (bumpers), **LT / RT** (triggers),
-**A B X Y**, **D-pad**, **L3 / R3** (click a stick), **Back** (the View button; only the park editor uses it). Skating itself has no keyboard
+**A B X Y**, **D-pad**, **L3 / R3** (click a stick), **Back** (the View button). Skating itself has no keyboard
 controls; keyboard keys are listed only where they exist.
 
 Almost everything starts from **LB**. Hold it while the board is out and the buttons you can use are listed at the bottom right of the screen.
@@ -24,6 +24,7 @@ Almost everything starts from **LB**. Hold it while the board is out and the but
   - [build a skate park](#build-a-skate-park)
   - [label things in the world (and add them to the park editor)](#label-things-in-the-world-and-add-them-to-the-park-editor)
 - [VISE Menu pages](#vise-menu-pages)
+- [Keyboard keys](#keyboard-keys)
 - [Traps and fixes](#traps-and-fixes)
 - [Settings (vise-skate.ini)](#settings-vise-skateini)
 
@@ -40,7 +41,7 @@ Almost everything starts from **LB**. Hold it while the board is out and the but
 | Hold **LB** | Show the key list |
 | **LB** + **D-pad right** | Open the skate menu while skating, or back to the key list from it (boards, teleports, settings, park editor, debug) |
 | **LB** + **A** / **LB** + **X** | Speed / jump boost |
-| **LB** + **B** | Aim gun: gun mode on / off |
+| **LB** + **B** | Aim gun: gun mode on / off (not while **RB** is held: **LB** + **RB** + **B** is the emergency stop) |
 
 A PS5 DualSense or PS4 DualShock 4 works too (USB or Bluetooth, no Steam needed): Cross = A, Circle = B, Square = X,
 Triangle = Y, L1 / R1 = LB / RB, L2 / R2 = LT / RT, Create / Share = Back, Options = Start. The on-screen card then
@@ -212,13 +213,33 @@ Both reset to the ini values the next time the game starts.
 Skate menu > **Board**: **A** opens a group (Boards, Jokes, Weapons), **A** on a board picks it. It is applied at
 once and remembered.
 
+### review a ride
+
+Press **View** (PlayStation **Create / Share**) or **PgDn** while riding to review up to 15 seconds.
+**PgDn** or **View** again leaves it. Use **1** / **3** to jump between camera keys.
+Use **LT / RT** to scrub backward or forward, release to pause, and tap **LB / RB** to step frames.
+Playback supports 1×, 0.5× and 0.25× with matching Skate audio. Traffic and pedestrians remain live.
+
+Choose the recorded camera, free camera, tripod or keyframed path. Press **R3** or **Tab** for
+keyframe editing and use the D-pad prompts to manage up to 32 keys. Finish editing before
+ending the ride. Clips and camera keys are temporary.
+
 ### build a skate park
+
+Use **R3 + X** or **F** to toggle ground snapping and **R3 + Y** or **M** to place a session
+marker at the camera target. A saved layout keeps the scale of each ramp. While riding,
+use **LB + D-pad up** or **PgUp** to return to the marker. **RB + R3** toggles free flight.
+Resuming from flight or returning to an editor marker resets momentum and clears replay history.
+
 
 The park editor is a free camera with a palette (ramps, rails, ledges, bowls, park pieces and more).
 
-If the palette has no ramps, run Setup again ("Ramp models not generated").
+**The palette is empty for now.** The GTA VI props it used to hold were removed (they were not good enough); Skate 3
+pieces will come later. Layouts that mention a removed piece still load: that piece is skipped (one line in the log).
+Pieces you add yourself from the world (see the label editor below) still appear. After updating, run `setup.ps1 -From gen-ramps`
+once so the old pieces leave the palette.
 
-**Park editor.** Open it from the skate menu (**Park editor (free camera)**). If you were
+**Park editor.** Open it from the skate menu (**Park editor (free camera)**) or press **F3**. If you were
 skating, skating stops first and starts again when you leave. You are frozen and can't
 be hurt while editing. The card at the bottom always shows the buttons for what you're doing.
 
@@ -300,13 +321,15 @@ To put your park picks into the palette, close the game and run this in the vise
 .\setup.ps1 -From gen-ramps -Force -Install
 ```
 
-Then start the game. Each section holds at most 12 pieces (64 in all); **Ledges & blocks** already has 11, so only one
-more pick fits there. Picks that don't fit are skipped with a "section is full" message.
+Then start the game. Each section holds at most 12 pieces (64 in all). Picks that don't fit are skipped with a
+"section is full" message.
 
 ## VISE Menu pages
 
 Open VISE Menu with **F4** or **Insert**, or **RB** + **D-pad left** on the pad (VISE's default; changeable in VISE
-Menu settings). D-pad moves, **A** picks, **B** goes back. vise-skate adds one small page, **Skate**, as a fallback;
+Menu settings). vise-skate no longer uses F4 or Insert, and while VISE Menu is open the park editor and the review
+ignore the keyboard. Keep VISE's pad combo on **RB** + **D-pad left** or **RB** + **A** (not **LB** + **D-pad left**:
+that starts and stops skating). D-pad moves, **A** picks, **B** goes back. vise-skate adds one small page, **Skate**, as a fallback;
 everything else is in the [skate menu](#the-skate-menu):
 
 | Row | Does |
@@ -314,6 +337,24 @@ everything else is in the [skate menu](#the-skate-menu):
 | Start skating / Stop skating | Same as **LB** + **D-pad left** |
 | Open skate menu | Same as **LB** + **D-pad right** (close VISE Menu to use it) |
 | Status (logged) | Writes the status to the log |
+
+## Keyboard keys
+
+Skating has no keyboard keys. These few exist for starting, the park editor and the review. They sit off VISE's and
+vodka's own keys (VISE Menu F4 / Insert, VISE freecam / noclip F5 / F6 if you turned them on, vodka F5 to F10, `[` `]`).
+Change them in the `[keys]` block of `vise-skate.ini` (a key name such as `F11`, `PgUp`, `Pause`, `Q`, or a number such as
+`122`; `0` or `off` = no key; restart the game after a change; the keys in use are written to `vise.log` as `keys: ...`).
+
+| Key (`vise-skate.ini`) | Default | Does |
+|---|---|---|
+| `key_start_stop` | **F11** | Start / stop skating (same as **LB** + **D-pad left**) |
+| `key_editor` | **F3** | Open the park editor |
+| `key_marker` | **PgUp** | Return to the marker while riding (same as **LB** + **D-pad up**) |
+| `key_replay` | **PgDn** | Start / end the review (same as **View**; also resumes it after photo mode) |
+| `key_rescue` | **Pause** | Rescue: stop skating and recover from a stuck phone or pose |
+
+The old stop key **F10**, the park editor's **Insert** and the review's **[** **]** are gone (use **F11** to stop and **1** / **3**
+for camera keys). The pad chords are fixed.
 
 ## Traps and fixes
 
@@ -361,6 +402,7 @@ worth changing:
 | `bnd_props_all` | `cover` | Solid street objects near you (poles, signs, benches, tables, trees off) block the board: `off`, `cover` or `all` |
 | `wcache` | `1` | Use the world-cache tiles together with the game's live map collision |
 | `ramps`, `forge` | `1` | Ramp models in the park editor, and the park editor, on / off |
+| `key_start_stop`, `key_editor`, `key_marker`, `key_replay`, `key_rescue` (block `[keys]`) | `F11`, `F3`, `PgUp`, `PgDn`, `Pause` | Keyboard keys, see [Keyboard keys](#keyboard-keys) |
 | `forge_invert_y` | `0` | Invert look up/down in the park editor |
 | `legend` | `overlay` | The LB key list and skate menu; `hint` uses the game's hint box, `off` hides it |
 | `fall_guard` | `1` | Put you back on a safe spot if you fall through the map |

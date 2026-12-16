@@ -289,8 +289,8 @@ bool parse(std::vector<uint8_t> file, Table& out) {
         if (!skate_data::finite(v)) r.bad = true;
     }
     if (r.bad) return bad("category / triangle table does not parse");
-    if (li.count == 0 || li.count > static_cast<uint32_t>(kMaxModels))
-        return bad("model count " + std::to_string(li.count) + " (1.." + std::to_string(kMaxModels) + ")");
+    if (li.count > static_cast<uint32_t>(kMaxModels))  // 0 = the empty palette (2026-12-14)
+        return bad("model count " + std::to_string(li.count) + " (0.." + std::to_string(kMaxModels) + ")");
     struct RawModel {
         size_t id, display, group, name;
     };

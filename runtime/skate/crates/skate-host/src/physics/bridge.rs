@@ -1,3 +1,4 @@
+// Modified for vise-skate: configurable ride physics and animation timing.
 // Modified by xdyujx for GTA VI (vise-skate), 2026-12-09: SK8V overlay patch 0050 (velocity boost; GTA VI port); collision_shapes (debug view); WORLD_COLLISION (diagnostic switches; 2026-12-10 bit 2, body vs moving host bodies only). Apache-2.0, see runtime/NOTICE.
 // Modified by worthlessnorms for GTA VI (vise-skate): moving geometry installed as mesh triangles with edge data plus volumes (set_dynamic_geometry). Apache-2.0, see runtime/NOTICE.
 use super::{GamePhysics, PlayerControls, SkaterRuntime};
@@ -110,6 +111,7 @@ pub struct Controls {
     pub right: [i16; 2],
 }
 pub struct Session {
+    base_gravity: skate_core::math::Vector3,
     physics: GamePhysics,
     skater: SkaterRuntime,
     controls: PlayerControls,
@@ -166,6 +168,7 @@ impl Session {
         let skater = SkaterRuntime::load(root, &graphs, &physics, "easy")?;
         eprintln!("IW4L_SKATE_LOAD skater {}ms", started.elapsed().as_millis());
         Ok(Self {
+            base_gravity: physics.settings.step.simulation.gravity_acceleration,
             physics,
             skater,
             controls: PlayerControls::load(root)?,
@@ -252,6 +255,11 @@ impl Session {
         self.advance_published()
     }
     fn advance_published(&mut self) -> Result<(), String> {
+        let scale=crate::ride_tuning::gravity();
+        let mut g=self.base_gravity;
+        g.y *= scale;
+        self.physics.settings.step.simulation.gravity_acceleration=g;
+        self.skater.player_input.processed.gravity_2648=f32::from_bits(0xc11c_cccd)*scale;
         let published = self.input.tick_input();
         self.markers
             .advance(&self.input, &self.physics, &mut self.skater);

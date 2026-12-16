@@ -60,6 +60,7 @@ struct Model {
 };
 
 struct Cfg {
+    int scan_ms = 12;
     bool on = true;               // bnd_on
     int tri_budget = 9000;        // bnd_tri_budget: exact template triangles per send (nearest first)
     bool props = true;            // bnd_props
@@ -128,16 +129,17 @@ bool scan_objects(const vise::Vec3& at, float radius, int max, std::vector<Obj>&
 // scan_objects in parts. scan_begin creates the itemset and queries it (false: failed, nothing to abort); scan_step
 // reads up to `budget` more entries and returns 0 (more to read), 1 (done) or -1 (failed); done / failed end the job
 // (itemset destroyed); scan_abort ends an active job early. Begin and finish IN THE SAME TICK: an itemset kept across
-// ticks returned 0 entities from then on.
+// ticks returned 0 entities from then on. With time_capped, a step that walks past bnd_scan_ms ends the job there
+// (done, `cut` set): the entries it did not reach are not read this scan.
 struct ScanJob {
     uint64_t set = 0;
     int count = 0, i = 0, produced = 0, max = 0;
-    bool active = false, ok = true;
+    bool active = false, ok = true, cut = false;
     vise::Vec3 at{};
     float radius = 0;
 };
 bool scan_begin(const vise::Vec3& at, float radius, int max, ScanJob& j);
-int scan_step(ScanJob& j, int budget, std::vector<Obj>& out);
+int scan_step(ScanJob& j, int budget, std::vector<Obj>& out, bool time_capped = false);
 void scan_abort(ScanJob& j);
 // 2026-12-14 bridge sites: the bounds cache folder (bridges.tsv, bridge_poses.tsv live there)
 const std::wstring& dir();

@@ -1739,7 +1739,7 @@ void scan_props(const vise::Vec3& me, ULONGLONG now, void* rt) {
     // gave 131 of 256 and every later scan 0 entities, so no prop loaded for the session.
     // An itemset lives within one tick: never keep one across ticks.
     std::vector<ebounds::Obj> objs;
-    const int step = ebounds::scan_step(job, 1 << 30, objs);
+    const int step = ebounds::scan_step(job, 1 << 30, objs, true);
     if (step < 0) {
         ++s.sec.o_scan_fail;  // a failed scan counts no misses
         s.scan_taken.clear();
@@ -1835,7 +1835,7 @@ void scan_props(const vise::Vec3& me, ULONGLONG now, void* rt) {
             continue;
         }
         const float d = dist3(t.pos, me);
-        if (t.extra && !following(t, now)) {  // bnd_props_all: left the gate (or the scan): unload now
+        if (!job.cut && t.extra && !following(t, now)) {  // bnd_props_all: left the gate (or the scan): unload now
             ++s.sec.pa_dropped;
             const auto next = std::next(it);
             obj_erase(it, "left the bnd_props_all gate", now);
@@ -1850,7 +1850,7 @@ void scan_props(const vise::Vec3& me, ULONGLONG now, void* rt) {
             continue;
         }
         // inside the radius the scan covered (centred where it began: it spans a few ticks)
-        if (dist3(t.pos, job.at) < bc.props_radius - 1.0f && !following(t, now)) {  // a pushed prop: own scans
+        if (!job.cut && dist3(t.pos, job.at) < bc.props_radius - 1.0f && !following(t, now)) {  // a pushed prop: own scans
             ++s.sec.o_missed;
             if (++t.miss >= s.cfg.obj_miss_scans) {
                 ++s.sec.o_drop_miss;

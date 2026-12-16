@@ -18,7 +18,7 @@
 namespace quickmenu {
 namespace {
 
-constexpr uint16_t kXLShoulder = 0x0100, kXA = 0x1000, kXB = 0x2000, kXX = 0x4000, kXY = 0x8000;
+constexpr uint16_t kXLShoulder = 0x0100, kXRShoulder = 0x0200, kXA = 0x1000, kXB = 0x2000, kXX = 0x4000, kXY = 0x8000;
 constexpr uint16_t kFace = kXA | kXB | kXX | kXY;
 
 // Optional runtime export (SK8V `boost` branch, 2026-12-09, overlay patch 0050; ABI stays 8): adds `dv` (GTA world,
@@ -397,6 +397,7 @@ TickOut tick(const TickIn& in) {
         for (uint16_t bit : {kXA, kXX, kXB, kXL3, kXR3}) {  // 2026-12-09: Y left to Skate (no page switch)
             if (!(edges & bit)) continue;
             s.masked |= bit;  // hidden from Skate until released (even after LB goes up)
+            if (bit == kXB && (b & kXRShoulder)) continue;  // 2026-12-14 (user): LB + RB + B is the emergency stop, not the gun toggle
             if (bit == kXY) {
                 if (kPageCount > 1) {
                     s.page = (s.page + 1) % kPageCount;

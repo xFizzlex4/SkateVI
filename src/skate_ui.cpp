@@ -332,7 +332,7 @@ bool open_menu(bool skating, State::List which, int hl) {
         std::snprintf(s.board_row, sizeof(s.board_row), "Board: %s", board::model_display(board::model_selected()));
         add(s.board_row, Pick::board, -1);
         add(kRowTeleport, Pick::none, kOpenTeleports);
-        if (ramps::enabled()) add(kRowRamps, Pick::none, kOpenRamps);  // 2026-12-09 ramps
+        if (ramps::enabled() && ramps::model_count() > 0) add(kRowRamps, Pick::none, kOpenRamps);  // empty palette: no row  // 2026-12-09 ramps
         add(kRowMarkReview, Pick::none, kMarkReview);  // 2026-12-09 rail-editor
         if (!skating) add(kRowStart, Pick::toggle_skate, -1);  // LB + d-pad right also starts / stops
     } else if (which == State::List::teleport) {
@@ -352,7 +352,7 @@ bool open_menu(bool skating, State::List which, int hl) {
         for (int i = 0, r = 0; i < ramps::model_count() && r < kMaxRows; ++i) {
             if (ramps::model_category(i) != cat) continue;
             std::snprintf(s.model_rows[r], sizeof(s.model_rows[r]), "%s%s", ramps::model_display(i),
-                          i == ramps::model_selected() ? " (current)" : "");
+                          i == ramps::model_selected() ? " (current)" : ramps::model_failed(i) ? " (unavailable)" : "");
             add(s.model_rows[r], Pick::none, i);
             ++r;
         }

@@ -28,7 +28,8 @@ struct Entry {
     std::string model;
     float x = 0, y = 0, z = 0;
     float heading_deg = 0;
-    float pitch_deg = 0, roll_deg = 0;  // 2026-12-09 forge2 (optional keys)
+    float pitch_deg = 0, roll_deg = 0;
+    float scale = 1.0f;  // 2026-12-09 forge2 (optional keys)
 };
 
 struct File {
@@ -47,6 +48,10 @@ inline std::string to_json(const File& f) {
         std::snprintf(b, sizeof(b), "%s\n    {\"model\": \"%s\", \"x\": %.4f, \"y\": %.4f, \"z\": %.4f, \"heading_deg\": %.3f",
                       i ? "," : "", e.model.c_str(), e.x, e.y, e.z, e.heading_deg);
         out += b;
+        if (e.scale != 1.0f) {
+            std::snprintf(b, sizeof(b), ", \"scale\": %.3f", e.scale);
+            out += b;
+        }
         if (e.pitch_deg != 0.0f || e.roll_deg != 0.0f) {  // 2026-12-09 forge2
             std::snprintf(b, sizeof(b), ", \"pitch_deg\": %.3f, \"roll_deg\": %.3f", e.pitch_deg, e.roll_deg);
             out += b;
@@ -76,6 +81,8 @@ inline bool from_json(const std::string& text, File& f, std::string& err, int& s
             e.y = static_cast<float>(r.num_or("y", NAN));
             e.z = static_cast<float>(r.num_or("z", NAN));
             e.heading_deg = static_cast<float>(r.num_or("heading_deg", 0.0));
+            e.scale = static_cast<float>(r.num_or("scale", 1.0));
+            if (!(e.scale >= .25f && std::isfinite(e.scale))) e.scale = 1.f;
             e.pitch_deg = static_cast<float>(r.num_or("pitch_deg", 0.0));  // 2026-12-09 forge2
             e.roll_deg = static_cast<float>(r.num_or("roll_deg", 0.0));
             if (!std::isfinite(e.pitch_deg + e.roll_deg)) e.pitch_deg = e.roll_deg = 0;
@@ -137,3 +144,16 @@ inline void rotate_about_centre(const float lo[3], const float hi[3], float& ox,
 }
 
 }  // namespace ramps_store
+
+// Draw distance of a placed piece (the special per-model ramp decks were scrapped 2026-12-14 with the GTA VI props).
+namespace ride_surface {
+// Budget for a view from beyond the far lip, with headroom for a chase camera.
+inline float reach(const float* lo,const float* hi,float scale){
+    float ext[3];
+    for(int j=0;j<3;++j)ext[j]=std::fmax(std::fabs(lo[j]),std::fabs(hi[j]));
+    return std::hypot(ext[0],ext[1],ext[2])*scale;
+}
+inline int draw_distance(float radius){
+    return int(std::ceil(std::fmin(65535.f,500.f+6.f*radius)));
+}
+}
