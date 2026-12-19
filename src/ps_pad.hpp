@@ -36,6 +36,9 @@ bool latest(State& out);
 std::string name();
 // Diagnostics: "vid:pid" of every present HID interface (tests/ps_pad_test.cpp --list).
 std::string list_hid();
+// One-shot non-blocking HID attribute probe for Sony DualSense / DualShock 4 (VID 0x054C).
+// Never spawns or wakes the background HID reader thread; safe alongside IronMac Native DualSense.
+bool probe_sony_hid();
 
 // Button names for the pad in use: set by the pad reader when the source changes, read by the overlay / menus.
 void set_ps_names(bool on);

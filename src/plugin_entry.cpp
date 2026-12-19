@@ -326,6 +326,7 @@ struct Config {
     std::vector<uint32_t> controls;
     std::vector<std::string> control_names;
     std::string pad_source = "auto";
+    std::string pad_prompts = "auto";
     bool camera = false;
     bool dt_wall = false;
     float aspect = 16.0f / 9.0f;
@@ -434,6 +435,7 @@ Config load_config(const std::wstring& path, const std::wstring& bin, bool& foun
         c.control_names.push_back(n);
     }
     c.pad_source = ini_str(path, "pad_source", "auto");
+    c.pad_prompts = ini_str(path, "pad_prompts", "auto");
     c.camera = ini_num(path, "camera", 0) != 0;
     c.dt_wall = ini_str(path, "dt_source", "wall") != "frame";  // 2026-12-08: wall by default. VISE can tick several times per game frame, and GET_FRAME_TIME then counted the same frame 2-4x (Skate ran fast)
     c.aspect = std::clamp(static_cast<float>(ini_num(path, "aspect_ratio", 1.7778)), 0.5f, 5.0f);
@@ -598,18 +600,36 @@ struct PadReader {
     uint32_t gp_id = 0;
     std::string gp_name;
     ULONGLONG next_scan = 0;
+    std::string prompt_mode = "auto";
     XGetStateFn xget = nullptr;
     DWORD x_slot = XUSER_MAX_COUNT;
+    DWORD x_probed_slot = XUSER_MAX_COUNT;
+    bool x_is_sony = false;
     ULONGLONG next_x_scan = 0;
     SvPad last{};
     uint32_t packet = 0;
     const char* source = "none";
     std::string last_logged;
 
-    void init(const std::string& mode) {
-        want_sdl = mode != "xinput" && mode != "hid";
-        want_x = mode != "sdl" && mode != "hid";
-        want_hid = mode == "auto" || mode == "hid";  // PlayStation pads read directly
+    static std::string lower_ascii(std::string v) {
+        for (char& ch : v)
+            if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+        return v;
+    }
+
+    static std::string env_lower(const char* name) {
+        char buf[64]{};
+        const DWORD n = GetEnvironmentVariableA(name, buf, static_cast<DWORD>(sizeof(buf)));
+        if (n == 0 || n >= sizeof(buf)) return {};
+        return lower_ascii(std::string(buf, n));
+    }
+
+    void init(const std::string& mode, const std::string& prompts = "auto") {
+        const std::string m = lower_ascii(mode);
+        prompt_mode = lower_ascii(prompts);
+        want_sdl = m != "xinput" && m != "hid";
+        want_x = m != "sdl" && m != "hid";
+        want_hid = m == "auto" || m == "hid";  // PlayStation pads read directly when XInput/SDL3 have no pad
         if (want_hid) pspad::start();
         if (want_x) {
             HMODULE x = GetModuleHandleW(L"xinput1_4.dll");
@@ -696,12 +716,26 @@ struct PadReader {
         return true;
     }
 
-    // The pad's family, for button names ("PlayStation" or "Xbox"): SDL's name, or the HID reader.
+    // The pad's family, for button names ("PlayStation" or "Xbox"): explicit pad_prompts, IronMac env
+    // (WINMAC_PROMPTS / WINMAC_DUALSENSE), PlayStation HID, SDL3 Sony vendor/name, or one-shot Sony HID probe.
     bool playstation() const {
+        if (prompt_mode == "playstation" || prompt_mode == "ps" || prompt_mode == "dualsense") return true;
+        if (prompt_mode == "xbox") return false;
+        const std::string wp = env_lower("WINMAC_PROMPTS");
+        if (wp == "ps" || wp == "playstation" || wp == "dualsense") return true;
+        if (wp == "xbox") return false;
         if (std::strcmp(source, "PlayStation (HID)") == 0) return true;
-        if (std::strcmp(source, "SDL3") != 0) return false;
-        for (const char* k : {"DualSense", "DualShock", "PS5", "PS4", "PlayStation", "Wireless Controller"})
-            if (gp_name.find(k) != std::string::npos) return true;
+        if (std::strcmp(source, "SDL3") == 0) {
+            if (sony) return true;
+            for (const char* k : {"DualSense", "DualShock", "PS5", "PS4", "PlayStation", "Wireless Controller"})
+                if (gp_name.find(k) != std::string::npos) return true;
+            return false;
+        }
+        if (std::strcmp(source, "XInput") == 0) {
+            const std::string wd = env_lower("WINMAC_DUALSENSE");
+            if (wd == "1" || wd == "true" || wd == "yes" || wd == "on") return true;
+            return x_is_sony;
+        }
         return false;
     }
 
@@ -734,8 +768,16 @@ struct PadReader {
                 for (DWORD i = 0; i < XUSER_MAX_COUNT && !ok; ++i)
                     if (xget(i, &st) == ERROR_SUCCESS) ok = true, x_slot = i;
             }
-            if (!ok) read_hid(p);  // no XInput pad: a PlayStation pad over HID, if any
+            if (!ok) {
+                x_probed_slot = XUSER_MAX_COUNT;
+                x_is_sony = false;
+                read_hid(p);  // no XInput pad: a PlayStation pad over HID, if any
+            }
             if (ok) {
+                if (x_slot != x_probed_slot) {
+                    x_probed_slot = x_slot;
+                    x_is_sony = pspad::probe_sony_hid();
+                }
                 p.connected = 1;
                 p.buttons = st.Gamepad.wButtons;
                 p.left_trigger = st.Gamepad.bLeftTrigger;
@@ -5405,10 +5447,11 @@ void tick_body() {
         std::string who = std::string(p.pad.source) + (raw_pad.connected ? "" : " (none)");
         if (std::strcmp(p.pad.source, "SDL3") == 0 && !p.pad.gp_name.empty()) who += " '" + p.pad.gp_name + "'";
         if (std::strcmp(p.pad.source, "PlayStation (HID)") == 0) who += " '" + pspad::name() + "'";
-        if (who != p.pad.last_logged) {
+        const bool want_ps = p.pad.playstation();
+        if (who != p.pad.last_logged || want_ps != pspad::ps_names()) {
             p.pad.last_logged = who;
-            pspad::set_ps_names(p.pad.playstation());
-            LOGI("pad: reading %s%s", who.c_str(), p.pad.playstation() ? " (PlayStation button names)" : "");
+            pspad::set_ps_names(want_ps);
+            LOGI("pad: reading %s%s", who.c_str(), want_ps ? " (PlayStation button names)" : "");
         }
     }
     SvPad pad = raw_pad;
@@ -6252,7 +6295,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
             p->cfg.enabled = false;
             return VISE_OK;
         }
-        p->pad.init(p->cfg.pad_source);
+        p->pad.init(p->cfg.pad_source, p->cfg.pad_prompts);
         testbridge::init(host, p->ini_path);  // 2026-12-10: off unless ini test_bridge=1 (pipe worker, no natives)
         if (stats::init(skate_dir() + L"\\skate-stats.jsonl"))  // 2026-12-11 live stats (writer thread, no natives)
             LOGI("live stats: one record a second in plugins\\skate\\skate-stats.jsonl (tools/debug-view)");

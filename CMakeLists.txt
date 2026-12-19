@@ -94,7 +94,7 @@ else()
 endif()
 target_include_directories(vise_skate_asi PRIVATE "${SK8V_INCLUDE_DIR}")  # no generated/ include path (runtime-data)
 # 2026-12-09 worldcache: the tiles are compressed with the Windows Compression API (cabinet.dll, Windows 8+)
-target_link_libraries(vise_skate_asi PRIVATE Cabinet)
+target_link_libraries(vise_skate_asi PRIVATE cabinet)
 
 set_target_properties(vise_skate_asi PROPERTIES
     PREFIX ""
@@ -157,7 +157,7 @@ if(VISE_SKATE_TESTS)
     target_compile_features(world_cache_test PRIVATE cxx_std_20)
     target_include_directories(world_cache_test PRIVATE "${SK8V_INCLUDE_DIR}")
     target_compile_definitions(world_cache_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
-    target_link_libraries(world_cache_test PRIVATE Cabinet)
+    target_link_libraries(world_cache_test PRIVATE cabinet)
     if(MSVC)
         target_compile_options(world_cache_test PRIVATE /W4 /permissive- /utf-8 /EHsc)
     endif()

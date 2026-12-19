@@ -359,6 +359,21 @@ std::string ps_rename(const std::string& s) {
     return out;
 }
 
+bool probe_sony_hid() {
+    Api api;
+    if (!api.load()) return false;
+    bool found = false;
+    each_hid(api, [&](const wchar_t* path) {
+        HidAttr a;
+        if (attrs(api, path, a) && model_of(a.VendorID, a.ProductID) != 0) {
+            found = true;
+            return true;
+        }
+        return false;
+    });
+    return found;
+}
+
 std::string list_hid() {
     Api api;
     if (!api.load()) return "hid.dll / setupapi.dll unavailable";
