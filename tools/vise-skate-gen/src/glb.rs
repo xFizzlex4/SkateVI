@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 /// VISE_SKATE_VICERPF, else vicerpf.exe on PATH (skate_paths.VICERPF).
 pub fn vicerpf() -> PathBuf {
-    std::env::var_os("VISE_SKATE_VICERPF").filter(|v| !v.is_empty()).map_or_else(|| PathBuf::from("vicerpf.exe"), PathBuf::from)
+    std::env::var_os("VISE_SKATE_VICERPF").filter(|v| !v.is_empty()).map_or_else(|| PathBuf::from(if cfg!(windows) { "vicerpf.exe" } else { "vicerpf" }), PathBuf::from)
 }
 
 /// `vicerpf convert [args] <game>/<entry> -o <out>` (cwd = generated/work), unless `<out>/<entry>.glb` exists.

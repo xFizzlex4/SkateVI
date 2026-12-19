@@ -265,7 +265,8 @@ fn real_main() -> Result<()> {
                 region,
                 simplify: !a.flag("--no-simplify"),
                 compress: match a.val("--compress")?.as_deref() {
-                    None | Some("lzms") => compress::LZMS,
+                    None => if cfg!(windows) { compress::LZMS } else { compress::NONE },
+                    Some("lzms") => compress::LZMS,
                     Some("xpress") => compress::XPRESS_HUFF,
                     Some("none") => compress::NONE,
                     Some(x) => bail!("--compress lzms|xpress|none, not {x}"),

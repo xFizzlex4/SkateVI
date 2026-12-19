@@ -874,9 +874,17 @@ fn build_tile(cell: (i64, i64), blocks: &[(&ContainerParts, &Block)], out_dir: &
     for (cp, b) in blocks {
         let mut z = vec![0u8; b.len as usize];
         {
-            use std::os::windows::fs::FileExt;
             let f = std::fs::File::open(&cp.file).with_context(|| format!("opening {}", cp.file.display()))?;
-            f.seek_read(&mut z, b.off)?;
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::FileExt;
+                f.seek_read(&mut z, b.off)?;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::FileExt;
+                f.read_exact_at(&mut z, b.off)?;
+            }
         }
         let raw = unzlib(&z)?;
         let n = u32::from_le_bytes(raw[0..4].try_into().unwrap()) as usize;

@@ -43,3 +43,18 @@ __pycache__/
 /python/
 /python.download/
 /setup-gui-error.log
+
+# SkateVI (Mac / IronMac port) strict exclusions: never commit ISOs, dumps, binaries, or caches
+*.iso
+*.xiso
+*.asi
+*.dll
+*.exe
+*.dylib
+*.so
+*.svpm
+worldcache/
+data/*.bin
+target/
+build/
+.DS_Store

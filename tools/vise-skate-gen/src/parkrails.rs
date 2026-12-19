@@ -843,7 +843,7 @@ pub fn run(game: &Game, gen: &Path, prog: &Progress) -> Result<()> {
     let (glb_dir, cwork) = (park_dir.join("glb"), park_dir.join("census"));
     let census_exe = std::env::var_os("VISE_SKATE_CENSUS")
         .filter(|v| !v.is_empty())
-        .map_or_else(|| work.join("skate_rail_census").join("target").join("release").join("skate_rail_census.exe"), PathBuf::from);
+        .map_or_else(|| work.join("skate_rail_census").join("target").join("release").join(if cfg!(windows) { "skate_rail_census.exe" } else { "skate_rail_census" }), PathBuf::from);
     if !census_exe.exists() {
         bail!("skate_rail_census.exe not found ({}): setup.ps1 builds it (tools/gen/skate_rail_census, cargo)", census_exe.display());
     }

@@ -40,7 +40,7 @@ fn end() -> Result<(), u32> {
     set(THREAD_MODE_BACKGROUND_END)
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
 
