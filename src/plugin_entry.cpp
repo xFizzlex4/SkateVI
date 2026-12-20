@@ -6262,9 +6262,18 @@ int ext_rows(int which, ExtRow* out, int max) {
 
 VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
     try {
+        // SkateVI uses only ABI 1.8 host slots (vise_host_api_v1 is identical between ABI 1.8 and 1.10;
+        // zero ABI 1.9 pause-icon / anim-scale or ABI 1.10 draw-canvas slots are called).
+        // Accept any host ABI >= 1.8 (VISEforMac 0.8.0 and upstream VISE 0.9.x+) regardless of SDK header version.
+        constexpr uint16_t kMinViseAbiMinor = 8;
+        if (!host) return VISE_ERR_INVALID_ARG;
+        if (host->size < sizeof(vise_host_api_v1) || host->abi_major != VISE_ABI_MAJOR ||
+            host->abi_minor < kMinViseAbiMinor) {
+            return VISE_ERR_ABI_MISMATCH;
+        }
         vise::Host api(host);
-        if (const auto st = api.check(); st != VISE_OK) return st;
         if (const auto st = vise::fill_info(info, "vise-skate", kVersion, "vise-skate contributors"); st != VISE_OK) return st;
+        info->abi_minor = kMinViseAbiMinor;
         auto* p = new Plugin();
         p->host = host;
         g = p;

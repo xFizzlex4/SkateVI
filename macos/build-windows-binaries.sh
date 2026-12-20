@@ -32,7 +32,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --vise-sdk) VISE_SDK_DIR="$2"; shift 2 ;;
     --out) OUT_DIR="$2"; shift 2 ;;
-    --asi-only) BUILD_RUNTIME=0; shift ;;
+    --asi-only|--plugin-only) BUILD_RUNTIME=0; shift ;;
     --runtime-only) BUILD_ASI=0; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown arg: $1" >&2; usage; exit 2 ;;
@@ -56,11 +56,19 @@ fi
 
 if [[ "$BUILD_ASI" -eq 1 ]]; then
   if [[ -z "$VISE_SDK_DIR" ]]; then
-    for cand in "$REPO_ROOT/../VISE/sdk/include" "/workspace/wh59-vise/src/sdk/include" "/workspace/wh47-vise/VISEforMac/sdk/include"; do
+    for cand in "$HOME/.cache/vise-sdk-0.8.0" "$REPO_ROOT/../VISE/sdk/include" "/workspace/wh47-vise/VISEforMac/sdk/include" "/workspace/wh59-vise/src/sdk/include"; do
       if [[ -f "$cand/vise.h" ]]; then
         VISE_SDK_DIR="$cand"
         break
       fi
+    done
+  fi
+  if [[ -z "$VISE_SDK_DIR" || ! -f "$VISE_SDK_DIR/vise.h" ]]; then
+    VISE_SDK_DIR="$HOME/.cache/vise-sdk-0.8.0"
+    mkdir -p "$VISE_SDK_DIR"
+    echo "[SkateVI] Fetching VISE v0.8.0 (ABI 1.8) SDK headers into $VISE_SDK_DIR..."
+    for f in vise.h vise.hpp vise_game.hpp vise_natives.hpp; do
+      curl -fsSL "https://raw.githubusercontent.com/letilav0/VISE/v0.8.0/sdk/include/$f" -o "$VISE_SDK_DIR/$f"
     done
   fi
   if [[ -z "$VISE_SDK_DIR" || ! -f "$VISE_SDK_DIR/vise.h" ]]; then
