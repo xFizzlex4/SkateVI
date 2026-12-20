@@ -84,19 +84,54 @@ mod windows {
     const _: () = assert!(size_of::<State>() == 16);
     const _: () = assert!(size_of::<Capabilities>() == 20);
 
-    #[link(name = "xinput")]
+    type GetStateFn = unsafe extern "system" fn(u32, *mut State) -> u32;
+    type GetCapsFn = unsafe extern "system" fn(u32, u32, *mut Capabilities) -> u32;
+
+    #[link(name = "kernel32")]
     unsafe extern "system" {
-        fn XInputGetState(index: u32, state: *mut State) -> u32;
-        fn XInputGetCapabilities(index: u32, flags: u32, capabilities: *mut Capabilities) -> u32;
+        fn GetModuleHandleA(name: *const i8) -> *mut core::ffi::c_void;
+        fn LoadLibraryA(name: *const i8) -> *mut core::ffi::c_void;
+        fn GetProcAddress(module: *mut core::ffi::c_void, proc_name: *const i8) -> *const core::ffi::c_void;
+    }
+
+    // Resolve XInput by symbol name at runtime instead of static ordinal import from xinput.lib
+    // (VISE's xinput1_4.dll proxy has ordinal_base=2 and exports by name; static ordinal 1 fails LoadLibraryW with error 317).
+    fn xinput_fns() -> Option<(GetStateFn, Option<GetCapsFn>)> {
+        static FNS: std::sync::OnceLock<Option<(GetStateFn, Option<GetCapsFn>)>> = std::sync::OnceLock::new();
+        *FNS.get_or_init(|| unsafe {
+            let mut m = GetModuleHandleA(c"xinput1_4.dll".as_ptr());
+            if m.is_null() {
+                m = LoadLibraryA(c"xinput1_4.dll".as_ptr());
+            }
+            if m.is_null() {
+                return None;
+            }
+            let gs = GetProcAddress(m, c"XInputGetState".as_ptr());
+            if gs.is_null() {
+                return None;
+            }
+            let gc = GetProcAddress(m, c"XInputGetCapabilities".as_ptr());
+            Some((
+                core::mem::transmute::<*const core::ffi::c_void, GetStateFn>(gs),
+                if gc.is_null() {
+                    None
+                } else {
+                    Some(core::mem::transmute::<*const core::ffi::c_void, GetCapsFn>(gc))
+                },
+            ))
+        })
     }
 
     pub(super) fn poll(
         index: u32,
         cache: &mut CapabilityCache,
     ) -> Result<DevicePacket, DeviceError> {
+        let Some((get_state, get_caps)) = xinput_fns() else {
+            return Err(DeviceError::Disconnected);
+        };
         let mut state = MaybeUninit::<State>::uninit();
         // SAFETY: properly aligned writable storage with the SDK's exact C ABI.
-        let result = unsafe { XInputGetState(index, state.as_mut_ptr()) };
+        let result = unsafe { get_state(index, state.as_mut_ptr()) };
         if result != 0 {
             cache.invalidate();
         }
@@ -107,9 +142,12 @@ mod windows {
             return Err(DeviceError::State(result));
         }
         let subtype = cache.get(std::time::Instant::now(), || {
+            let Some(get_caps) = get_caps else {
+                return Ok(1);
+            };
             let mut capabilities = MaybeUninit::<Capabilities>::uninit();
             // SAFETY: writable storage with the SDK ABI; read only on success.
-            let result = unsafe { XInputGetCapabilities(index, 1, capabilities.as_mut_ptr()) };
+            let result = unsafe { get_caps(index, 1, capabilities.as_mut_ptr()) };
             if result != 0 {
                 return Err(DeviceError::Capabilities(result));
             }
