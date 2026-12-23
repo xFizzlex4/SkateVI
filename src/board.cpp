@@ -122,7 +122,7 @@ struct ModelDef {
     // REQUEST_MODEL never finished in game (vise.log 2026-12-09: ar_adb / ar_kozlov / sniper / mg "not loaded after
     // 300 ticks", in cdimage 1 valid 1) [game]; no script requests any weapons.rpf model by key [script: 2896 names
     // scanned, extracted/_analysis/engine-decomp/2026-12-09-boardload]; the game builds weapons through
-    // _CREATE_WEAPON_OBJECT_ASYNC (weapon item hash, task type 0x425FEA071C340970) [script], not used here (rule 5).
+    // _CREATE_WEAPON_OBJECT_ASYNC (weapon item hash, task type 0x425FEA071C340970) [script], not used here.
     const char* alt = nullptr;
     bool weapon_asset = false;
 };
@@ -1390,7 +1390,7 @@ void spawn_tick() {
             return fail(b);
         }
         if (!seh_pin(s.holder, task)) {
-            s.engine_ok = false;  // 2026-12-09 audit: a faulting engine call stays off for the session (rule 8)
+            s.engine_ok = false;  // 2026-12-09 audit: a faulting engine call stays off for the session
             return fail("task pin faulted (engine path off until restart)");
         }
         s.strong = static_cast<uint32_t>(s.holder[0]);
@@ -1414,7 +1414,7 @@ void spawn_tick() {
                 const uint64_t err = q[4];
                 const vise::NativeHandle h{q[5], q[6]};
                 if (!seh_unpin(s.holder)) {
-                    s.engine_ok = false;  // 2026-12-09 audit: off for the session after a fault (rule 8)
+                    s.engine_ok = false;  // 2026-12-09 audit: off for the session after a fault
                     BLOGW("task unpin faulted: engine path off until restart");
                 }
                 s.pinned = false;
@@ -2468,7 +2468,7 @@ bool spawn_submit(uint64_t model, const vise::Vec3& at, SpawnJob& j, const char*
     const uintptr_t task = static_cast<uintptr_t>(c.return_u64(0));
     if (task < 0x10000u || !readable(task, 0x40)) return why = "bad task pointer", false;
     if (!seh_pin(j.holder, task)) {
-        s.engine_ok = false;  // off for the session after a fault (rule 8)
+        s.engine_ok = false;  // off for the session after a fault
         return why = "task pin faulted (engine path off until restart)", false;
     }
     j.strong = static_cast<uint32_t>(j.holder[0]);

@@ -11,7 +11,7 @@
 //    see 0).
 // 2. Prop hide (ini cloth_hide_props=0, menu toggle): while skating, PED::_REQUEST_PED_ALL_PROPS_VISIBILITY(ped, 0)
 //    (re-asserted every 2 s); at the stop PED::_RESET_ALL_PED_PROPS_VISIBILITY(ped) (VISE re-deep: restores visibility
-//    on up to 6 attached props). Visibility only: no prop is removed, nothing is respawned (CLAUDE.md rules 6-7).
+//    on up to 6 attached props). Visibility only: no prop is removed, nothing is respawned.
 //
 // Natives only from the tick. Log prefix "[skate] cloth:".
 #pragma once

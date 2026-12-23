@@ -322,7 +322,7 @@ void start_render() {
     transition::mark("camera rendering");
 }
 
-// The elected script program can change (CLAUDE.md rule 4): check the camera still exists and renders.
+// The elected script program can change: check the camera still exists and renders.
 void reassert() {
     State& s = S();
     const ULONGLONG now = GetTickCount64();
@@ -443,7 +443,7 @@ VEngine& VE() {
 // 2026-12-09 lifecycle (transition costs): VirtualQuery is not O(1): it walks the pages of the region to report its
 // size, and the timecycle modifiers sit in a large uniform heap region. camera.vignette cost 57-357 ms per start and
 // stop.camera_off 20-45 ms (vise.log 2026-12-09), all of it in these checks. Reads are now SEH-guarded copies only
-// (rule 9: guarded reads); a write target is checked with VirtualQuery once per address (cached) and every write is
+// (guarded reads); a write target is checked with VirtualQuery once per address (cached) and every write is
 // still SEH-guarded and read back.
 bool readable(uintptr_t a, size_t n, bool write = false) {
     if (a < 0x10000u || a > 0x00007FFFFFFEFFFFull - n) return false;

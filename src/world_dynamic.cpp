@@ -499,7 +499,7 @@ void keep_claim(Track& t) {
     c.push_bool(true);
     c.push_bool(true);
     nat(nh::SET_ENTITY_AS_MISSION_ENTITY, c, "SET_ENTITY_AS_MISSION_ENTITY");
-    if (ent_bool(nh::IS_ENTITY_A_MISSION_ENTITY, t.h, "IS_ENTITY_A_MISSION_ENTITY")) {  // rule 10: read it back
+    if (ent_bool(nh::IS_ENTITY_A_MISSION_ENTITY, t.h, "IS_ENTITY_A_MISSION_ENTITY")) {  // read it back
         t.keep = 1;
         ++g_keep.claimed;
         ++g_keep.total_claimed;

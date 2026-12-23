@@ -33,8 +33,8 @@ timeout: a paused or loading game doesn't tick). Every command except `state` is
 | `rails_nearest` | | the World menu's "Log nearest rails": the 5 nearest rails with distances in vise.log (`nearest 5 to the player`) |
 | `native` | `hash` ("0x..." string), `args`: `[{"i32":n}, {"u32":n}, {"u64":"0x.."}, {"f32":x}, {"bool":b}, {"vec3":[x,y,z]}, {"handle":"player_ped"}, {"handle":["0xlo","0xhi"]}]` | `status`, `cells` (hex), `f32`, `i32` per return cell |
 
-`native` is for synchronous natives. It refuses CLAUDE.md rule 6's two natives, GIVE_WEAPON_TO_PED (async in 1.0.2.1)
-and every `*_ASYNC` native of VISE's native DB (31, incl. the PERSCHAR force spawn of rule 7). The list goes by DB
+`native` is for synchronous natives. It refuses the two natives whose last argument is a script callback, GIVE_WEAPON_TO_PED (async in 1.0.2.1)
+and every `*_ASYNC` native of VISE's native DB (31, incl. the PERSCHAR force spawn). The list goes by DB
 name: an async native without `_ASYNC` in its name (a `TASK_*` with a token cell) is not caught, so don't call those.
 
 It also refuses VEHICLE::GET_CLOSEST_VEHICLE (0xC9BAE7E4AD0BA2FC): even with correct arguments, a bare call can fault

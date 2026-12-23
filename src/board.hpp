@@ -88,7 +88,7 @@ void shutdown();
 // ---- 2026-12-09 ramps: the board's proven object create path, for other modules' props (ramps.cpp) ----
 // CREATE_OBJECT_NO_OFFSET with the current program's object task token (type 0x5A67CA801EB43EC7 from its type table,
 // scanned in batches), the task pinned, its status polled ((q[2] >> 16) & 0xFF >= 5 = finished) and unpinned only
-// then (CLAUDE.md rules 5 / 8: build + signature checks, SEH, off for the session after a fault). Tick only. One job
+// then (build + signature checks, SEH, off for the session after a fault). Tick only. One job
 // object per create; a job that is still running after 300 polls is left pinned (never unpinned while running).
 struct SpawnJob {
     uint64_t holder[4] = {};

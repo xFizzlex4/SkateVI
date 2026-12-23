@@ -760,7 +760,7 @@ void run(const TickIn& in) {
     const ULONGLONG now = GetTickCount64();
     const float dt = std::clamp(in.dt, 0.0f, 0.1f);
     controls::suppress();  // every GTA action off this frame (pause / frontend kept: controls.cpp)
-    // re-assert what binds to the calling script (CLAUDE.md rule 4): the camera and the freeze
+    // re-assert what binds to the calling script: the camera and the freeze
     if (now >= s.next_check) {
         s.next_check = now + 500;
         if (s.cam < 0 || !cam_bool(nh::DOES_CAM_EXIST, "DOES_CAM_EXIST")) {

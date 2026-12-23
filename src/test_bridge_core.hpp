@@ -150,17 +150,17 @@ inline size_t cell_count(const std::vector<Arg>& a) {
     return n;
 }
 
-// Natives the bridge refuses: their last argument is a script callback (CLAUDE.md rule 6, crashed the game), they
-// are async (task-token pattern, rule 5; a bare call would leave an unpinned task), or a bare call faults inside the
+// Natives the bridge refuses: their last argument is a script callback (these crashed the game), they
+// are async (task-token pattern; a bare call would leave an unpinned task), or a bare call faults inside the
 // game's own code.
-// The list: rule 6's two natives, GIVE_WEAPON_TO_PED (async in 1.0.2.1), every *_ASYNC name in VISE's
-// profiles/natives.1.0.2.1.json (31; includes PERSCHAR force spawn, CLAUDE.md rule 7) and GET_CLOSEST_VEHICLE.
+// The list: the two script-callback natives, GIVE_WEAPON_TO_PED (async in 1.0.2.1), every *_ASYNC name in VISE's
+// profiles/natives.1.0.2.1.json (31; includes the PERSCHAR force spawn) and GET_CLOSEST_VEHICLE.
 // shortcut: name-based, so an async native without _ASYNC in its DB name (TASK_* with a token cell) is not caught;
 // a real fix needs the program's task-type table.
 inline bool refused(uint64_t hash) {
     static const uint64_t kRefused[] = {
-        0x7CB2C44217AD78A0ull,  // MISC::_FETCH_OUTFIT_COLLECTION_KITS_ASYNC (rule 6)
-        0xCB938A84ADA7AA53ull,  // ADD_INVENTORY_ITEM_TO_PED (rule 6, name unverified)
+        0x7CB2C44217AD78A0ull,  // MISC::_FETCH_OUTFIT_COLLECTION_KITS_ASYNC
+        0xCB938A84ADA7AA53ull,  // ADD_INVENTORY_ITEM_TO_PED (name unverified)
         0xF6B90B9A3B4F8493ull,  // GIVE_WEAPON_TO_PED / VI_GIVE_ITEM_TO_PED_ASYNC
         0xBE0CD35CB9D2103Dull, 0xEC0416C84F509BFFull, 0x42687BA33EC86A16ull, 0xEEE1A7927BDBDDFDull,
         0x28C06A9D385C0DAEull, 0xA490361132B4E30Aull, 0xC362C39E29C959CEull, 0xDA34BB10F77B476Cull,

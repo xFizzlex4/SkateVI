@@ -47,7 +47,7 @@
 //      "Find pose writer" = hardware write watch (debug registers, VEH; skeleton.cpp) on those records and S+0.
 //      Layout: code/brain/character/notes/ped-skeleton.md.
 //
-// Rules (CLAUDE.md): natives only in the tick; menu callbacks only set atomics; no WAIT / Sleep / fibers; engine
+// Rules: natives only in the tick; menu callbacks only set atomics; no WAIT / Sleep / fibers; engine
 // (RVA) calls only in skeleton.cpp (build + signature checks, SEH, off on the first fault); runtime calls are
 // SEH-guarded and switch the runtime off on a fault;
 // every action logs what it did and reads the result back.
@@ -5349,13 +5349,13 @@ std::string test_command(const mini_json::Value& c) {
         rails::menu_log_nearest(nullptr);
         return "{\"ok\":true}";
     }
-    if (cmd == "give_weapon")  // GIVE_WEAPON_TO_PED is async in 1.0.2.1 (task-token pattern, CLAUDE.md rule 5)
+    if (cmd == "give_weapon")  // GIVE_WEAPON_TO_PED is async in 1.0.2.1 (task-token pattern)
         return err("give_weapon is not implemented (async native, needs the task-token pattern): equip a weapon by hand");
     if (cmd == "native") {
         uint64_t hash = 0;
         const mini_json::Value* hv = c.get("hash");
         if (!hv || !testbridge::parse_u64(*hv, hash)) return err("native needs \"hash\": \"0x...\"");
-        if (testbridge::refused(hash)) return err("refused: this native crashes or is async (CLAUDE.md rules 5, 6)");
+        if (testbridge::refused(hash)) return err("refused: this native crashes or is async");
         std::vector<testbridge::Arg> args;
         std::string e;
         if (!testbridge::parse_args(c.get("args"), args, e)) return err(e);

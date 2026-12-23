@@ -11,7 +11,7 @@
 //
 // Natives (tick only): CREATE_CAMERA(DEFAULT_SCRIPTED_CAMERA, 1), SET_CAM_ACTIVE, RENDER_SCRIPT_CAMS, SET_CAM_COORD,
 // SET_CAM_ROT (radians, order 2), SET_CAM_FOV, DOES_CAM_EXIST / IS_CAM_RENDERING (re-assert every 500 ms: the
-// elected script program can change, CLAUDE.md rule 4), DESTROY_CAM. Vignette fix modes (see below):
+// elected script program can change), DESTROY_CAM. Vignette fix modes (see below):
 // _CLEAR_CAM_DOF_PARAMS, SET_CAM_MOTION_BLUR_STRENGTH, _SET_LENS_MODEL_OF_CAM, _SET_TIMECYCLE_MODIFIER_BY_HASH,
 // SET_TIMECYCLE_MODIFIER_STRENGTH, GET_TIMECYCLE_MODIFIER_INDEX, CLEAR_TIMECYCLE_MODIFIER.
 #pragma once
