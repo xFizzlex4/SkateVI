@@ -34,8 +34,6 @@ __pycache__/
 *.ilk
 .vs/
 .vscode/
-# Claude Code (agent worktrees, local settings)
-/.claude/
 
 # Downloads staged by the setup wizard (downloads.json; a release ships the bundled ones) and the portable Python
 # tools/get-python.ps1 unpacks from them

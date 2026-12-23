@@ -56,7 +56,7 @@ fi
 
 if [[ "$BUILD_ASI" -eq 1 ]]; then
   if [[ -z "$VISE_SDK_DIR" ]]; then
-    for cand in "$HOME/.cache/vise-sdk-0.8.0" "$REPO_ROOT/../VISE/sdk/include" "/workspace/wh47-vise/VISEforMac/sdk/include" "/workspace/wh59-vise/src/sdk/include"; do
+    for cand in "$HOME/.cache/vise-sdk-0.8.0" "$REPO_ROOT/../VISE/sdk/include"; do
       if [[ -f "$cand/vise.h" ]]; then
         VISE_SDK_DIR="$cand"
         break

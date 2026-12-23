@@ -52,5 +52,5 @@ skater only. Unlimited airtime keeps ground penetration recovery active. Disable
 the 30-second air limit.
 
 The INI setting `bnd_scan_ms` limits object scanning to a time budget in milliseconds
-(default 12, range 0–100). Zero disables the budget. A partial scan keeps previously tracked
+(default 12, range 0 to 100). Zero disables the budget. A partial scan keeps previously tracked
 objects until a complete scan can confirm a miss.

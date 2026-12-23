@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# SkateVI (Mac / IronMac) — Full Native Asset Generator & VISE Installer
+# SkateVI (Mac / IronMac): native asset generator and VISE installer
 # Runs all Rust + Python 3 generators natively on macOS ARM64 / Linux (zero Wine).
 set -euo pipefail
 
